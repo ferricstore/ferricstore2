@@ -24,7 +24,7 @@ use super::router::Router;
 use super::{NodeError, QueueNode};
 
 pub(super) use archiver::Running;
-pub(super) use reads::{get, list};
+pub(super) use reads::{get, list, restore};
 pub use status::ArchiveStanding;
 pub(super) use status::{measured, status};
 

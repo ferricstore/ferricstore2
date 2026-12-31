@@ -7,7 +7,7 @@ use wf_ports::consensus::log::CommittedProposal;
 use super::{
     PeekOwner, ProposalRoute, ReplayItem, peek_owner, route_proposals, single_shard_proposal,
 };
-use crate::supervision::shard::command::Logged;
+use crate::supervision::shard::command::{Logged, Restored};
 use crate::supervision::shard::sink;
 
 fn route_16(partition: &Partition) -> usize {
@@ -78,6 +78,14 @@ fn peek_owner_matches_full_decode_routing_across_every_variant() -> Result<(), S
             bytes: b"v".to_vec(),
             expires_at: None,
         },
+        Logged::Restored(Box::new(Restored {
+            partition: named.clone(),
+            until: 7,
+            pack: b"01a2".to_vec(),
+            image: b"img".to_vec(),
+            values: Vec::new(),
+            held: Vec::new(),
+        })),
         Logged::Policy {
             flow_type: b"jobs".to_vec(),
             generation: 1,

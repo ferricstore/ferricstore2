@@ -309,6 +309,7 @@ impl ShardState {
                 kind, name, value, ..
             } => self.restore_governance(*kind, name, value.clone()),
             Logged::Level(level) => self.take_level(*level),
+            Logged::Restored(restored) => self.put_restored(restored),
             Logged::Marker { .. } => Ok(Outcome::NotEligible),
             Logged::Group(changes) => changes
                 .iter()

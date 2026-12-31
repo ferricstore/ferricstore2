@@ -216,6 +216,10 @@ impl QueueNode {
             }
             FlowCommand::Workers(command) => return reply(router.workers.run(&command)),
             FlowCommand::Archive(Command::Status) => return archive::status(router, reply),
+            FlowCommand::Archive(Command::Restore(restore)) => {
+                flush_buckets(&mut buckets, router, wakes);
+                return archive::restore(router, *restore, reply);
+            }
             FlowCommand::Fork(command) => {
                 flush_buckets(&mut buckets, router, wakes);
                 return fork::run(router, *command, reply);

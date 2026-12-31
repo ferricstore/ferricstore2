@@ -178,6 +178,11 @@ const FORMS: &[Form] = &[
         Grammar::General(specs::ARCHIVE_LIST),
     ),
     form(
+        "FLOW.ARCHIVE.RESTORE",
+        &["id"],
+        Grammar::General(specs::ARCHIVE_RESTORE),
+    ),
+    form(
         "FLOW.RETENTION_CLEANUP",
         &[],
         Grammar::General(specs::RETENTION_CLEANUP),

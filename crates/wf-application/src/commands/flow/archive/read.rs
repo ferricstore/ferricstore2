@@ -137,14 +137,14 @@ impl Cursor {
 }
 
 /// The name under `key`, which has to be there.
-fn named(opts: &Opts<'_>, key: &str) -> Result<Vec<u8>, FlowError> {
+pub(super) fn named(opts: &Opts<'_>, key: &str) -> Result<Vec<u8>, FlowError> {
     match opts.get(key) {
         Some(Term::Bin(name)) if !name.is_empty() => Ok(name.clone()),
         _ => Err(FlowError::flow(key, "must be a non-empty string")),
     }
 }
 
-fn finished(opts: &Opts<'_>) -> Result<Span, FlowError> {
+pub(super) fn finished(opts: &Opts<'_>) -> Result<Span, FlowError> {
     let span = Span {
         from: opts.non_neg_integer("from_ms")?.unwrap_or(0),
         to: opts.non_neg_integer("to_ms")?.unwrap_or(u64::MAX),

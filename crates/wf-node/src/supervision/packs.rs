@@ -64,6 +64,15 @@ impl Packs {
         packs.last_key_value().map(|(name, _)| name.clone())
     }
 
+    /// Whether pack `name` is stored and of `class`.
+    pub(crate) fn has(&self, name: &[u8], class: &str) -> bool {
+        let packs = self.packs.read().unwrap_or_else(PoisonError::into_inner);
+        let pack = std::str::from_utf8(name)
+            .ok()
+            .and_then(|name| packs.get(name));
+        pack.is_some_and(|pack| pack.stored.is_some() && pack.class == class)
+    }
+
     /// The stored packs that are `wanted`, the newest first.
     pub(crate) fn stored(
         &self,

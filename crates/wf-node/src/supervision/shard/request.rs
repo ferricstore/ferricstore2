@@ -72,10 +72,14 @@ impl Request {
 
     /// Whether a client asked for it and it may change something, so that the
     /// log takes it. What the archiver asks for is little, and lets the disk
-    /// go as the end of a retention does (ADR-068).
+    /// go as the end of a retention does (ADR-068); a Flow that comes back is
+    /// as much as any.
     pub(crate) fn changes(&self) -> bool {
-        let of_a_client = !self.internal() && !matches!(self, Self::Peek { .. } | Self::Archive(_));
-        of_a_client && !self.reads_only()
+        match self {
+            Self::Peek { .. } => false,
+            Self::Archive(op) => matches!(op, ArchiveOp::Restore { .. }),
+            _ => !self.internal() && !self.reads_only(),
+        }
     }
 
     /// Answers it with `error` without running it.

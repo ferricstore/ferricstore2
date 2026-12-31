@@ -109,6 +109,7 @@ pub(in super::super) mod suite {
             finished_at_ms: 1_000,
             version,
             refs: refs.to_vec(),
+            from_pack: None,
         };
         assert_eq!(about(&image), Some(expected));
         // One whose record is cut goes into no pack; a cold file's checksum

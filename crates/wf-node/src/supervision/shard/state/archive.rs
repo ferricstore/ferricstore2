@@ -12,12 +12,14 @@ use super::value::Unread;
 use super::{Key, Logged, Parts, ShardState, flow_key};
 
 mod body;
+mod restore;
 mod shown;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use super::removals::{Ends, Waiting};
 pub(crate) use body::{about, body};
+pub(crate) use restore::Restore;
 pub(crate) use shown::{Ask, Unshown, shown};
 
 /// Where a Flow's image is.

@@ -37,6 +37,11 @@ impl Held {
         refs.is_some_and(|refs| refs.contains(reference))
     }
 
+    /// Whether any Flow holds `reference`.
+    pub(in crate::supervision::shard::state) fn is_held(&self, reference: &Vec<u8>) -> bool {
+        self.holders.contains_key(reference)
+    }
+
     /// The references the Flow under `key` holds, as it attached them.
     pub(in crate::supervision::shard::state) fn refs(&self, key: &Key) -> &[Vec<u8>] {
         self.by_flow.get(key).map_or(&[], Vec::as_slice)
@@ -56,7 +61,7 @@ impl Held {
 
 /// The owner (hash tag, id) of a reference to a Flow's value; `None` for a
 /// shared value's, which lives on its own.
-fn owner(reference: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+pub(in crate::supervision::shard::state) fn owner(reference: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let parsed = value::parse_ref(reference)?;
     match parsed.target {
         ValueRef::Named { owner, .. } => Some((parsed.tag, owner)),
@@ -121,13 +126,28 @@ impl ShardState {
             if owner.0 == tag && owner.1 == *key.1 {
                 continue;
             }
-            let held = self.held.by_flow.entry(key.clone()).or_default();
-            if held.contains(reference) {
-                continue;
-            }
-            held.push(reference.clone());
-            let holders = self.held.holders.entry(reference.clone()).or_default();
-            *holders = holders.saturating_add(1);
+            self.hold_one(key, reference, Some(owner));
+        }
+    }
+
+    /// Records that the Flow under `key` holds `refs`, all of them: also the
+    /// shared values that came back from the archive with a Flow, which are here
+    /// for no other reason.
+    pub(in crate::supervision::shard::state) fn hold_all(&mut self, key: &Key, refs: &[Vec<u8>]) {
+        for reference in refs {
+            self.hold_one(key, reference, owner(reference));
+        }
+    }
+
+    fn hold_one(&mut self, key: &Key, reference: &Vec<u8>, owner: Option<(Vec<u8>, Vec<u8>)>) {
+        let held = self.held.by_flow.entry(key.clone()).or_default();
+        if held.contains(reference) {
+            return;
+        }
+        held.push(reference.clone());
+        let holders = self.held.holders.entry(reference.clone()).or_default();
+        *holders = holders.saturating_add(1);
+        if let Some(owner) = owner {
             let references = self.held.owners.entry(owner).or_default();
             *references = references.saturating_add(1);
         }
@@ -210,6 +230,6 @@ impl ShardState {
     /// Restores a Flow's holdings from a shard image.
     pub(crate) fn restore_holdings(&mut self, partition: Partition, id: Vec<u8>, refs: &[Vec<u8>]) {
         let key = super::super::flow_key(partition, id);
-        self.hold(&key, refs);
+        self.hold_all(&key, refs);
     }
 }

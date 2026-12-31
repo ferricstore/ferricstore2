@@ -16,6 +16,7 @@ mod aside;
 mod packs;
 mod policy;
 mod read;
+mod restore;
 mod status;
 mod store;
 

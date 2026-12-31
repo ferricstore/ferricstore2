@@ -26,14 +26,14 @@ use super::{
 };
 
 /// What `FLOW.ARCHIVE.GET` tells of Flow `id` of partition `p`.
-fn archived(node: &QueueNode, id: &str, more: &[(&str, Term)]) -> TestResult<Term> {
+pub(super) fn archived(node: &QueueNode, id: &str, more: &[(&str, Term)]) -> TestResult<Term> {
     let mut get = vec![("id", text(id)), ("partition_key", text("p"))];
     get.extend_from_slice(more);
     Ok(run(node, "FLOW.ARCHIVE.GET", &get)??)
 }
 
 /// The fields of `flow` but those of `without`, in order.
-fn fields(flow: &Term, without: &[&str]) -> TestResult<Vec<(Vec<u8>, Term)>> {
+pub(super) fn fields(flow: &Term, without: &[&str]) -> TestResult<Vec<(Vec<u8>, Term)>> {
     let Term::Map(fields) = flow else {
         return Err(format!("no Flow: {flow:?}").into());
     };
@@ -44,7 +44,7 @@ fn fields(flow: &Term, without: &[&str]) -> TestResult<Vec<(Vec<u8>, Term)>> {
 }
 
 /// A node that has no Flow of `ids`, each of type `t`, but in a pack.
-fn packed(path: &Path, store: &Arc<Store>, ids: &[&str]) -> TestResult<QueueNode> {
+pub(super) fn packed(path: &Path, store: &Arc<Store>, ids: &[&str]) -> TestResult<QueueNode> {
     let node = archiving(path, store)?;
     policy(&node, "t", text("audit"))?;
     for id in ids {
@@ -58,7 +58,7 @@ fn packed(path: &Path, store: &Arc<Store>, ids: &[&str]) -> TestResult<QueueNode
 }
 
 /// The pack of an answer.
-fn pack(told: &Term) -> Term {
+pub(super) fn pack(told: &Term) -> Term {
     field(&field(told, "archive"), "pack")
 }
 

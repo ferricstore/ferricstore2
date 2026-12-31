@@ -10,9 +10,9 @@
 //! kind, the rewind target, the policy-indexed attribute names (count,
 //! then names) and state metadata key, the effects and governance
 //! ledger as an optional binary of their own encoding, the attached
-//! references, the kept value versions, the payload reference and the count of
-//! releases.
+//! references, the kept value versions and the tail ([`tail`]).
 
+pub(super) mod tail;
 #[cfg(test)]
 mod tests;
 
@@ -232,44 +232,7 @@ pub(super) fn encode(
     // Kept value versions (ADR-016 phase C): kind, name, version, term
     // flag and bytes each.
     encode_retained(out, meta, kept)?;
-    encode_tail(out, meta)
-}
-
-/// A stored value as the payload (audit gap G16), and how often the Flow was
-/// released (ADR-048). A Flow that was not is written as before that count: 0
-/// or 1, then the reference. 2 and 3 are the same with the count after them.
-fn encode_tail(out: &mut Vec<u8>, meta: &FlowMeta) -> Option<()> {
-    let counted = meta.releases > 0;
-    let flag = u8::from(meta.payload_ref.is_some());
-    out.push(if counted {
-        flag.saturating_add(2)
-    } else {
-        flag
-    });
-    if let Some(reference) = &meta.payload_ref {
-        bin(out, reference)?;
-    }
-    if counted {
-        out.extend_from_slice(&meta.releases.to_be_bytes());
-    }
-    Some(())
-}
-
-/// What [`encode_tail`] wrote.
-fn decode_tail(reader: &mut Reader<'_>) -> Result<(Option<Vec<u8>>, u64), Malformed> {
-    let (referenced, counted) = match reader.u8()? {
-        0 => (false, false),
-        1 => (true, false),
-        2 => (false, true),
-        3 => (true, true),
-        _ => return Err(Malformed),
-    };
-    let reference = if referenced {
-        Some(reader.bin()?.to_vec())
-    } else {
-        None
-    };
-    Ok((reference, if counted { reader.u64()? } else { 0 }))
+    tail::encode(out, meta)
 }
 
 pub(super) fn read_term(reader: &mut Reader<'_>) -> Result<Term, Malformed> {
@@ -376,10 +339,11 @@ pub(super) fn decode(reader: &mut Reader<'_>) -> Result<FlowMeta, Malformed> {
         retained_unlogged: Vec::new(),
         payload_ref: None,
         releases: 0,
+        from_pack: None,
         // The shard holds the files of the values the record has on disk.
         placed: Placed::default(),
     };
-    (meta.payload_ref, meta.releases) = decode_tail(reader)?;
+    tail::decode(reader, &mut meta)?;
     Ok(meta)
 }
 

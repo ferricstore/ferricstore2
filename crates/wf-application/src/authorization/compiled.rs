@@ -171,6 +171,7 @@ fn permitted_as(command: &str) -> &str {
         "FLOW.WORKERS" | "FLOW.ARCHIVE.STATUS" => "FLOW.INFO",
         "FLOW.ARCHIVE.GET" => "FLOW.GET",
         "FLOW.ARCHIVE.LIST" => "FLOW.QUERY",
+        "FLOW.ARCHIVE.RESTORE" => "FLOW.CREATE",
         _ => command,
     }
 }

@@ -142,6 +142,9 @@ impl FlowCommand {
                 .map(|(owner, _)| (owner.as_slice(), put.partition_key.as_deref())),
             Self::Signal(signal) => Some((&signal.id, signal.partition_key.as_deref())),
             Self::Rewind(rewind) => Some((&rewind.id, rewind.partition_key.as_deref())),
+            Self::Archive(archive::Command::Restore(restore)) => {
+                Some((&restore.id, restore.partition_key.as_deref()))
+            }
             // A point read or history without a partition is in the run
             // id's auto bucket; collections and counts name a partition.
             Self::Query(query) => Some((query.run_id().unwrap_or_default(), query.partition_key())),
@@ -183,6 +186,7 @@ fn public_ids(command: FlowCommand) -> Result<FlowCommand, FlowError> {
         }
         FlowCommand::Many(batch) => batch.items.iter().any(|item| item.id.starts_with(prefix)),
         FlowCommand::Rewind(rewind) => rewind.id.starts_with(prefix),
+        FlowCommand::Archive(archive::Command::Restore(restore)) => restore.id.starts_with(prefix),
         FlowCommand::SpawnChildren(spawn) => spawn.parent_id.starts_with(prefix),
         _ => false,
     };

@@ -1,6 +1,6 @@
-//! The bytes that end a Flow's fields (ADR-048).
+//! The bytes that end a Flow's fields (ADR-048, ADR-068).
 
-use wf_application::commands::flow::record::FlowMeta;
+use wf_application::commands::flow::record::{FlowMeta, FromPack};
 
 use super::super::super::command::Reader;
 use super::Kept;
@@ -41,6 +41,45 @@ fn a_count_of_releases_is_written_only_when_there_is_one() -> Result<(), String>
             assert_eq!(decoded.payload_ref, meta.payload_ref);
             assert_eq!(reader.0, b"");
         }
+    }
+    Ok(())
+}
+
+/// One that was restored says from which pack, after the rest, where a release
+/// before it reads no more than 3.
+#[test]
+fn the_pack_of_a_restored_flow_is_written_last() -> Result<(), String> {
+    for (payload_ref, releases, tail) in [
+        (None, 0, 4_u8),
+        (Some(b"ref:p".to_vec()), 0, 5),
+        (None, 7, 6),
+        (Some(b"ref:p".to_vec()), 7, 7),
+    ] {
+        let meta = FlowMeta {
+            payload_ref: payload_ref.clone(),
+            releases,
+            from_pack: Some(Box::new(FromPack {
+                pack: b"01a2".to_vec(),
+                version: 9,
+            })),
+            ..FlowMeta::default()
+        };
+        let mut bytes = Vec::new();
+        super::encode(&mut bytes, &meta, Kept::Resident, true).ok_or("encode")?;
+        let reference = payload_ref.map_or(Vec::new(), |name| {
+            [&[0, 0, 0, 5][..], name.as_slice()].concat()
+        });
+        let count = if releases > 0 {
+            releases.to_be_bytes().to_vec()
+        } else {
+            Vec::new()
+        };
+        let pack = [&[0, 0, 0, 4][..], b"01a2", &9_u64.to_be_bytes()].concat();
+        let end = [vec![tail], reference, count, pack].concat();
+        assert!(bytes.ends_with(&end), "{tail}: {bytes:?}");
+        let mut reader = Reader(&bytes);
+        let decoded = super::decode(&mut reader).map_err(|_| "decode")?;
+        assert_eq!((decoded, reader.0), (meta, &b""[..]));
     }
     Ok(())
 }

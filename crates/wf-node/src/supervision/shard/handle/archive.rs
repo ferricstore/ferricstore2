@@ -1,15 +1,16 @@
 //! The archive's requests to a shard (ADR-068): what waits for a pack, where
-//! those Flows are, the removal of those a stored pack has, and, on shard 0,
-//! which packs there are and whether the node shows them.
+//! those Flows are, the removal of those a stored pack has, the return of one,
+//! and, on shard 0, which packs there are and whether the node shows them.
 
 use std::collections::BTreeMap;
 
+use wf_application::commands::flow::Term;
 use wf_application::commands::queue::ServiceError;
 
 use super::super::super::completer::Finish;
 use super::super::Done;
 use super::super::command::RoundLog;
-use super::super::state::archive::{Ends, Most, Packed, Taken, Value, Waiting};
+use super::super::state::archive::{Ends, Most, Packed, Restore, Taken, Value, Waiting};
 use super::super::state::{PackChange, ShardState, Unread};
 
 /// One request of the archiver, or of who reads packs.
@@ -34,6 +35,12 @@ pub(crate) enum ArchiveOp {
     Remove { packed: Vec<Packed>, done: Done<()> },
     /// Changes which packs there are, on shard 0.
     Pack { change: PackChange, done: Done<()> },
+    /// Takes a Flow of a pack back, for a client; what `FLOW.GET` tells of it
+    /// then.
+    Restore {
+        restore: Box<Restore>,
+        done: Done<Term>,
+    },
     /// Tells the node's retention once each pack stored before is shown, on
     /// shard 0.
     Ready { done: Done<u64> },
@@ -45,7 +52,11 @@ impl ArchiveOp {
         match self {
             Self::Remove { packed, .. } => packed.len(),
             Self::Values { refs, .. } => refs.len(),
-            Self::Waiting { .. } | Self::Take { .. } | Self::Pack { .. } | Self::Ready { .. } => 1,
+            Self::Waiting { .. }
+            | Self::Take { .. }
+            | Self::Pack { .. }
+            | Self::Restore { .. }
+            | Self::Ready { .. } => 1,
         }
     }
 
@@ -54,6 +65,7 @@ impl ArchiveOp {
             Self::Waiting { done } => done(Err(error)),
             Self::Take { done, .. } => done(Err(error)),
             Self::Values { done, .. } => done(Err(error)),
+            Self::Restore { done, .. } => done(Err(error)),
             Self::Ready { done } => done(Err(error)),
             Self::Remove { done, .. } | Self::Pack { done, .. } => done(Err(error)),
         }
@@ -93,6 +105,14 @@ pub(super) fn handle(
             let (result, change) = state.change_pack(change);
             log.extend(change);
             Finish::boxed(move |durable| done(durable.and(result)))
+        }
+        ArchiveOp::Restore { restore, done } => {
+            let restored = state.restore_packed(now, &restore);
+            let told = restored.map(|(told, change)| {
+                log.extend(Some(change));
+                told
+            });
+            Finish::boxed(move |durable| done(durable.and(told)))
         }
         ArchiveOp::Ready { done } => {
             let retention_ms = state.retention_ms();

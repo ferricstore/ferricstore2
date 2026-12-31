@@ -33,6 +33,8 @@ pub(super) const LIMIT_RELEASE: u8 = 27;
 pub(super) const START_AND_CLAIM: u8 = 28;
 /// The group's format level, raised.
 pub(super) const LEVEL: u8 = 29;
+/// A finished Flow, back from the archive (ADR-068).
+pub(super) const RESTORED: u8 = 30;
 
 /// The level that brought record kind `kind`; `None` for a kind this release
 /// does not know.
@@ -44,6 +46,7 @@ pub(super) const fn level(kind: u8) -> Option<u16> {
         | SIGNAL | CLAIM_CREDITED | RECLAIM_CREDITED | LIMIT_SPEND | LIMIT_LEASE
         | LIMIT_RELEASE | START_AND_CLAIM => Some(1),
         LEVEL => Some(2),
+        RESTORED => Some(5),
         _ => None,
     }
 }

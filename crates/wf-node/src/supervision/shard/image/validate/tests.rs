@@ -1,4 +1,5 @@
 mod corrupt;
+mod events;
 
 use std::collections::BTreeMap;
 
@@ -6,13 +7,10 @@ use wf_application::commands::flow::Term;
 use wf_application::commands::flow::children::{ChildGroup, Wait};
 use wf_application::commands::flow::create::MaxActive;
 use wf_application::commands::flow::effect::Governance;
-use wf_application::commands::flow::history::{HistoryEvent, HistoryKind};
-use wf_application::commands::flow::record::{FlowMeta, NamedValue, Retained};
+use wf_application::commands::flow::record::{FlowMeta, FromPack, NamedValue, Retained};
 use wf_application::commands::queue::Partition;
-use wf_domain::history::{EventKind, RetryHistory};
+use wf_domain::history::EventKind;
 use wf_domain::lease::{Lease, LeaseToken};
-use wf_domain::policy::{Backoff, BackoffKind, RetryPolicy};
-use wf_domain::retry::RetryDecision;
 use wf_domain::workflow::admission::{AdmissionLimits, MAX_INLINE_BYTES};
 use wf_domain::workflow::restoration::{WorkflowRecordData, restore_record};
 use wf_domain::workflow::{FlowValue, OnDisk, WorkflowRecord};
@@ -25,6 +23,7 @@ use super::super::{
     encode_shared, encode_stored, encode_stubs, listed,
 };
 use super::Checker;
+use events::rich_events;
 
 /// Whether `bytes` are an image, checked as one block.
 fn validate(bytes: &[u8]) -> bool {
@@ -162,45 +161,6 @@ fn rich_meta(with_group: bool) -> FlowMeta {
     meta
 }
 
-fn rich_events() -> Vec<HistoryEvent> {
-    vec![HistoryEvent {
-        kind: HistoryKind::Released,
-        at: 2_000,
-        version: 2,
-        state: b"queued".to_vec(),
-        fence: 1,
-        attempts: 1,
-        lease: Some((b"w1".to_vec(), 20_000)),
-        next_run_at: Some(20_000),
-        priority: 1,
-        refs: [Some(1), None, Some(1)],
-        retry: Some(RetryHistory {
-            decision: RetryDecision::Exhausted,
-            run_state: b"queued".to_vec(),
-            next_run_at: Some(TimestampMillis::new(25_000)),
-            policy: RetryPolicy {
-                max_retries: 2,
-                backoff: Backoff {
-                    kind: BackoffKind::Linear,
-                    base_ms: 50,
-                    max_ms: 500,
-                    jitter_pct: 5,
-                },
-                exhausted_to: b"failed".to_vec(),
-            },
-        }),
-        extras: [
-            Some(b"{}".to_vec().into()),
-            None,
-            Some(b"{}".to_vec().into()),
-            None,
-            None,
-            None,
-            Some(b"1000-1".to_vec().into()),
-        ],
-    }]
-}
-
 fn build_full_image() -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let p_auto = Partition::Auto(3);
@@ -209,13 +169,17 @@ fn build_full_image() -> Result<Vec<u8>, String> {
     let r2 = valid_record(true)?;
     let m1 = rich_meta(false);
     // One counts releases beside its payload reference, one without any
-    // (ADR-048).
+    // (ADR-048), which was restored from a pack (ADR-068).
     let m2 = FlowMeta {
         releases: 3,
         ..rich_meta(true)
     };
     let m3 = FlowMeta {
         releases: 0x0102_0304,
+        from_pack: Some(Box::new(FromPack {
+            pack: b"01a2".to_vec(),
+            version: 9,
+        })),
         ..FlowMeta::default()
     };
     let ev = rich_events();

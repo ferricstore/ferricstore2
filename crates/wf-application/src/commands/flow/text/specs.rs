@@ -345,3 +345,11 @@ pub(super) const ARCHIVE_LIST: Spec = &[
     ("LIMIT", "limit", Positive),
     ("CURSOR", "cursor", Binary),
 ];
+
+pub(super) const ARCHIVE_RESTORE: Spec = &[
+    ("PARTITION", "partition_key", Partition),
+    ("FROM", "from_ms", NonNegative),
+    ("TO", "to_ms", NonNegative),
+    ("RETENTION_TTL", "retention_ttl_ms", Positive),
+    ("RETENTION_TTL_MS", "retention_ttl_ms", Positive),
+];

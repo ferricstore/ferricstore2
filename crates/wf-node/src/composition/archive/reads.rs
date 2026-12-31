@@ -1,9 +1,10 @@
-//! `FLOW.ARCHIVE.GET` and `FLOW.ARCHIVE.LIST` (ADR-068, decisions 11 to 13):
-//! the registry says which packs there are, and a thread of the archive reads
-//! of them what it takes.
+//! `FLOW.ARCHIVE.GET`, `FLOW.ARCHIVE.LIST` and `FLOW.ARCHIVE.RESTORE` (ADR-068,
+//! decisions 11 to 15): the registry says which packs there are, and a thread of
+//! the archive reads of them what it takes.
 
 mod get;
 mod list;
+mod restore;
 #[cfg(test)]
 mod tests;
 
@@ -238,12 +239,12 @@ impl Search<'_> {
     }
 }
 
-/// Has a thread of the archive answer once shard 0 said that every pack stored
-/// before is shown, and what the node's retention is.
+/// Has a thread of the archive give `reply` its answer once shard 0 said that
+/// every pack stored before is shown, and what the node's retention is.
 fn ask(
     router: &Router,
     reply: Reply<Term>,
-    answer: impl FnOnce(&Search<'_>, u64) -> Result<Term, ServiceError> + Send + 'static,
+    answer: impl FnOnce(&Search<'_>, u64, Reply<Term>) + Send + 'static,
 ) {
     let Some(archive) = router.archive.get().map(Arc::clone) else {
         return reply(Err(no_archive()));
@@ -256,27 +257,34 @@ fn ask(
         };
         let asked = Arc::clone(&archive);
         asked.readers.hand(Box::new(move |may| {
+            if let Err(error) = may {
+                return reply(Err(error));
+            }
             let search = Search {
                 archive: &archive,
                 packs: &packs,
                 began: Instant::now(),
             };
-            reply(may.and_then(|()| answer(&search, retention_ms)));
+            answer(&search, retention_ms, reply);
         }));
     });
     router.send(0, Request::Archive(ArchiveOp::Ready { done }));
 }
 
+pub(in crate::composition) use restore::restore;
+
 /// Answers `FLOW.ARCHIVE.GET`.
 pub(in crate::composition) fn get(router: &Router, get: Get, reply: Reply<Term>) {
-    ask(router, reply, move |search, retention_ms| {
-        search.get(&get, retention_ms)
+    ask(router, reply, move |search, retention_ms, reply| {
+        reply(search.get(&get, retention_ms));
     });
 }
 
 /// Answers `FLOW.ARCHIVE.LIST`.
 pub(in crate::composition) fn list(router: &Router, list: List, reply: Reply<Term>) {
-    ask(router, reply, move |search, _| search.list(&list));
+    ask(router, reply, move |search, _, reply| {
+        reply(search.list(&list));
+    });
 }
 
 impl Archive {

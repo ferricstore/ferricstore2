@@ -238,6 +238,9 @@ pub fn flow(command: &FlowCommand) -> Vec<&[u8]> {
         FlowCommand::Archive(archive::Command::List(list)) => {
             vec![partition_or(list.partition_key.as_deref(), GLOBAL)]
         }
+        FlowCommand::Archive(archive::Command::Restore(restore)) => {
+            vec![partition_or(restore.partition_key.as_deref(), GLOBAL)]
+        }
         // One Flow, by its partition or id.
         FlowCommand::Mutate(_)
         | FlowCommand::StartAndClaim(_)

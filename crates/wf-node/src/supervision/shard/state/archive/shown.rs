@@ -2,6 +2,7 @@
 //! `FLOW.GET` told of it when it was here, with the values that its pack has.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use wf_application::commands::flow::record::{FlowMeta, Include, Values, View};
 use wf_application::commands::flow::{Term, history};
@@ -33,6 +34,15 @@ pub(crate) enum Unshown {
     Newer,
     /// It is not what a node wrote.
     Damaged,
+}
+
+impl fmt::Display for Unshown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Newer => "a later release wrote the Flow",
+            Self::Damaged => "the Flow is not what was written",
+        })
+    }
 }
 
 /// The fields of the Flow of `body`, as a `FLOW.GET` with its payload and all its

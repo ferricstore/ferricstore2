@@ -11,7 +11,7 @@ mod kind;
 use kind::{
     CANCEL, CLAIM, CLAIM_CREDITED, COMPLETE, CREATE, EXPIRE, EXTEND_LEASE, FAIL, GOVERNANCE, GROUP,
     LEVEL, LIMIT_LEASE, LIMIT_RELEASE, LIMIT_SPEND, MARKER, POLICY, PUT, RECLAIM, RECLAIM_CREDITED,
-    RETRY, RUN, SHARED, SIGNAL, START_AND_CLAIM, STEP_CONTINUE, TRANSITION,
+    RESTORED, RETRY, RUN, SHARED, SIGNAL, START_AND_CLAIM, STEP_CONTINUE, TRANSITION,
 };
 
 pub(crate) mod borrowed;
@@ -24,6 +24,7 @@ mod out;
 mod parts;
 pub(crate) mod peek;
 mod raw;
+mod restored;
 mod round;
 pub(super) mod shared;
 mod stored;
@@ -34,6 +35,7 @@ pub(crate) use delta::DeltaLogged;
 pub(crate) use delta_raw::encode_claim_credited_raw;
 pub(crate) use parts::{framed_parts, part_ends};
 pub(crate) use raw::{encode_claim_raw, raw_create_arrival};
+pub(crate) use restored::Restored;
 pub(crate) use round::RoundLog;
 pub(crate) use shared::take_records;
 
@@ -113,6 +115,8 @@ pub(crate) enum Logged {
     },
     /// The group's format level, raised to this one (ADR-047).
     Level(u16),
+    /// A finished Flow brought back from a pack of the archive (ADR-068).
+    Restored(Box<Restored>),
     /// Already-encoded log record bytes from fast-path Create/Claim/Complete,
     /// avoiding per-item `Logged` field clones and drop churn.
     Raw(Vec<u8>),
@@ -130,6 +134,7 @@ impl Logged {
             | Self::Put { partition, .. }
             | Self::Shared { partition, .. }
             | Self::Governance { partition, .. } => Some(partition),
+            Self::Restored(restored) => Some(&restored.partition),
             Self::Group(changes) => changes.first().and_then(Self::partition),
             Self::Delta(delta) => Some(delta.partition()),
             Self::Expire { .. }
@@ -219,6 +224,7 @@ impl Logged {
             | Self::Shared { .. }
             | Self::Policy { .. }
             | Self::Level(_)
+            | Self::Restored(_)
             | Self::Governance { .. } => {
                 stored::encode(self, out)?;
             }

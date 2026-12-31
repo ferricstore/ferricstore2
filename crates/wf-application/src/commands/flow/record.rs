@@ -58,6 +58,15 @@ impl Weigh for NamedValue {
     }
 }
 
+/// The pack of the archive a Flow was restored from (ADR-068).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FromPack {
+    /// The pack's name.
+    pub pack: Vec<u8>,
+    /// The Flow's version there: one that has it still did not change since.
+    pub version: u64,
+}
+
 /// A Flow's fields beyond the lifecycle record.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlowMeta {
@@ -121,6 +130,8 @@ pub struct FlowMeta {
     pub payload_ref: Option<Vec<u8>>,
     /// How often the Flow was released since it last moved on (ADR-048).
     pub releases: u64,
+    /// The pack it was restored from, if any.
+    pub from_pack: Option<Box<FromPack>>,
     /// The holds of the current values on disk (ADR-029); images name the
     /// places, which the record keeps.
     pub placed: Placed,
@@ -156,6 +167,7 @@ impl Default for FlowMeta {
             value_refs: Pages::new(),
             payload_ref: None,
             releases: 0,
+            from_pack: None,
             placed: Placed::default(),
         }
     }

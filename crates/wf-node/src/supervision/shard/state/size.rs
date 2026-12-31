@@ -81,7 +81,7 @@ fn guess(key: &Key, flow: Stored<'_>, events: usize) -> usize {
     bound(key, flow, (events, named.saturating_mul(events.max(1))))
 }
 
-fn too_large(size: usize, most: usize) -> ServiceError {
+pub(super) fn too_large(size: usize, most: usize) -> ServiceError {
     ServiceError::rejected(format!(
         "ERR flow is too large: it would take {size} bytes and may take at most {most}"
     ))

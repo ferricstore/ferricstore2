@@ -101,6 +101,7 @@ impl Reader {
         match command {
             FlowCommand::Get(get) => get.reader = reader(),
             FlowCommand::Archive(archive::Command::Get(get)) => get.reader = reader(),
+            FlowCommand::Archive(archive::Command::Restore(restore)) => restore.reader = reader(),
             FlowCommand::ValueMget(read) => read.reader = reader(),
             FlowCommand::ValuePut(put) if put.named.is_some() => put.reader = reader(),
             command => keys::lend(command, reader),

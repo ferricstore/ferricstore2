@@ -33,6 +33,7 @@ pub type ActsEmit<'a> = &'a mut dyn FnMut(Acts<'_>) -> Result<(), Refusal>;
 const TELL_TYPES: &[&str] = &[
     "FLOW.ARCHIVE.GET",
     "FLOW.ARCHIVE.LIST",
+    "FLOW.ARCHIVE.RESTORE",
     "FLOW.CANCEL",
     "FLOW.CANCEL_MANY",
     "FLOW.CLAIM_DUE",
@@ -158,6 +159,9 @@ impl Touched for FlowCommand {
             Self::Get(get) if get.reader.is_some() => emit(Acts::AtShard),
             // The pack tells its type, and the node asks the reader then.
             Self::Archive(archive::Command::Get(get)) if get.reader.is_some() => {
+                emit(Acts::AtShard)
+            }
+            Self::Archive(archive::Command::Restore(restore)) if restore.reader.is_some() => {
                 emit(Acts::AtShard)
             }
             Self::Archive(archive::Command::List(list)) => emit(Acts::OnType(&list.flow_type)),

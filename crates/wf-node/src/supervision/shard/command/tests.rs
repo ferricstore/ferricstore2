@@ -5,7 +5,7 @@
 use wf_application::commands::queue::Partition;
 
 use super::super::sink;
-use super::Logged;
+use super::{Logged, Restored};
 
 const BIG: usize = 2 * 1024 * 1024;
 
@@ -87,6 +87,14 @@ fn changes() -> Vec<Logged> {
             value: Some(big()),
         },
         Logged::Level(2),
+        Logged::Restored(Box::new(Restored {
+            partition: partition(),
+            until: 7,
+            pack: b"01a2".to_vec(),
+            image: big(),
+            values: vec![(b"ref-1".to_vec(), big()), (b"ref-2".to_vec(), Vec::new())],
+            held: vec![b"ref-2".to_vec()],
+        })),
     ]
 }
 
@@ -100,6 +108,7 @@ fn every_kind_of_record_has_the_level_that_brought_it() -> Result<(), String> {
         let expected = match kind {
             1..=12 | 16..=28 => Some(1),
             29 => Some(2),
+            30 => Some(5),
             _ => None,
         };
         let level = super::kind::level(kind);

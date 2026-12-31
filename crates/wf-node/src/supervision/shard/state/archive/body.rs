@@ -7,6 +7,7 @@
 //! reference and its bytes after a `u32` length each. A value that was gone by
 //! then is not there.
 
+use wf_application::commands::flow::record::FromPack;
 use wf_application::commands::queue::Partition;
 use wf_consensus::group::NEWEST;
 
@@ -74,6 +75,8 @@ pub(crate) struct About {
     pub(crate) version: u64,
     /// The values it has by reference, its payload's last.
     pub(crate) refs: Vec<Vec<u8>>,
+    /// The pack it came back from, and its version then.
+    pub(crate) from_pack: Option<FromPack>,
 }
 
 /// What `image` says of its Flow; `None` for one that does not read back whole,
@@ -88,10 +91,11 @@ pub(crate) fn about(image: &[u8]) -> Option<About> {
     if !ended(record.status()) {
         return None;
     }
-    let mut refs = Vec::new();
+    let (mut refs, mut from_pack) = (Vec::new(), None);
     if let Some(meta) = restored.meta {
         refs.extend(meta.value_refs.values().cloned());
         refs.extend(meta.payload_ref);
+        from_pack = meta.from_pack.map(|from| *from);
     }
     Some(About {
         flow_type: record.workflow_type().to_vec(),
@@ -101,6 +105,7 @@ pub(crate) fn about(image: &[u8]) -> Option<About> {
         version: record.version(),
         key: (restored.partition, restored.id),
         refs,
+        from_pack,
     })
 }
 
