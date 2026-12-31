@@ -50,9 +50,10 @@ about 700 MB/s of one core. So: **64 KiB blocks, level 3, in the order they come
 5. **One thread on the leader, the archiver, packs them**, one pack per class over all shards, closed at 64 MiB of images or 100,000 Flows, or when the
    oldest has waited an hour (`FERRICSTORE_ARCHIVE_MAX_WAIT_MS`). After a full pack the rest goes at once. It reads the cold files itself, so a shard only tells
    where they are. A Flow whose image is still in memory is written out by its shard, at most 512 Flows or 4 MiB in one turn.
-6. **A pack is two objects**, `<prefix>/<class>/<yyyy>/<mm>/<dd>/<uuidv7>.fpk` with the Flows and the same name with `.fpi` with its index: where each Flow is,
+6. **A pack is two objects**, `<prefix>/<class>/flows/<yyyy>/<mm>/<dd>/<uuidv7>.fpk` with the Flows and `<prefix>/<class>/index/…/<uuidv7>.fpi` with its index: where each Flow is,
    its key, type, state and times, and a bloom filter of the keys, 10 bits each. Each is one PUT, so there is no unfinished multipart upload. Every block
-   has a checksum. A pack can be read without this node's data, and the index can be made again from the pack.
+   has a checksum. They are in folders of their own because a rule of the bucket goes by prefix: the Flows of a class can move to where an object must be thawed first, and its
+   indexes stay where they can be read. A pack can be read without this node's data, and the index can be made again from the pack.
 7. **Three steps in the log, and no Flow goes before the third**:
    1. the pack's name, as *begun*, before its first byte is sent;
    2. the pack as *stored*, with its counts and times, once both objects are there;

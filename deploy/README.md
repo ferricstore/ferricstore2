@@ -226,8 +226,10 @@ Then name a class in a type's [policy](../docs/commands/policies.md#flowpolicyse
 packs and has no command yet that reads a Flow back.
 
 **The bucket.** Every class is a folder below the prefix, so a rule of the bucket
-can move `production/audit/` to a cheaper storage class after a while and let
-`production/short-term/` expire after a year. The node never deletes a pack that
+can move `production/audit/flows/` to a cheaper storage class after a while and let
+`production/short-term/` expire after a year. Move only `flows/` to a class whose
+objects must be thawed before they are read, such as Glacier Deep Archive: a search
+reads `index/`, which is small. The node never deletes a pack that
 is stored: what a rule deletes is gone. The node needs `s3:PutObject`, `s3:GetObject` and
 `s3:DeleteObject` below the prefix. It does not list the bucket.
 
@@ -258,9 +260,9 @@ the first Flow waits shows it before. Set the alert's 7200 seconds to twice your
 
 **Packs.** The Flows of a class are written together once the first has waited
 an hour (`FERRICSTORE_ARCHIVE_MAX_WAIT_MS`), or once there are 64 MiB or 100,000 of
-them. A pack is two objects, `<class>/<year>/<month>/<day>/<id>.fpk` with
-the Flows and `.fpi` with their index, compressed and with a checksum for
-every 64 KiB.
+them. A pack is two objects, `<class>/flows/<year>/<month>/<day>/<id>.fpk` with
+the Flows and `<class>/index/.../<id>.fpi` with what is in it, compressed and
+with a checksum for every 64 KiB.
 
 ## A group: how members find each other
 

@@ -23,12 +23,13 @@ use super::{
 fn packed(store: &Store, class: &str) -> TestResult<Vec<Taken>> {
     let mut flows = Vec::new();
     let names = store.names();
-    let below = format!("test/{class}/");
-    for name in names.iter().filter(|name| name.starts_with(&below)) {
-        let Some(base) = name.strip_suffix(".fpk") else {
+    let below = format!("test/{class}/flows/");
+    for name in &names {
+        let base = name.strip_prefix(&below);
+        let Some(base) = base.and_then(|base| base.strip_suffix(".fpk")) else {
             continue;
         };
-        if names.contains(&format!("{base}.fpi")) {
+        if names.contains(&format!("test/{class}/index/{base}.fpi")) {
             pack::flows(&store.object(name), |flow| flows.push(flow))?;
         }
     }
@@ -71,11 +72,11 @@ fn until_on_disk(node: &QueueNode, flows: i64) -> TestResult {
     Ok(())
 }
 
-/// That `name` is `<prefix>/<class>/<yyyy>/<mm>/<dd>/<UUIDv7>` with an end, of
-/// today or the day before.
-fn well_named(name: &str, class: &str, end: &str) -> bool {
+/// That `name` is `<prefix>/<class>/<part>/<yyyy>/<mm>/<dd>/<UUIDv7>` with the
+/// end of its part.
+fn well_named(name: &str, class: &str, (part, end): (&str, &str)) -> bool {
     let parts: Vec<&str> = name.split('/').collect();
-    let [prefix, of, year, month, day, file] = parts.as_slice() else {
+    let [prefix, of, own, year, month, day, file] = parts.as_slice() else {
         return false;
     };
     let Some(uuid) = file.strip_suffix(end) else {
@@ -86,7 +87,7 @@ fn well_named(name: &str, class: &str, end: &str) -> bool {
     };
     let dated = digits(year, 4) && digits(month, 2) && digits(day, 2);
     let version = uuid.len() == 36 && uuid.as_bytes().get(14) == Some(&b'7');
-    (*prefix, *of) == ("test", class) && dated && version
+    (*prefix, *of, *own) == ("test", class, part) && dated && version
 }
 
 #[test]
@@ -118,11 +119,12 @@ fn what_waits_goes_into_a_pack_with_all_a_read_could_tell() -> TestResult {
         assert!(!has(&node, id)?, "{id}");
     }
     let names = store.names();
-    let [fpi, fpk, of_u_i, of_u_k] = names.as_slice() else {
+    let [fpk, fpi, of_u_k, of_u_i] = names.as_slice() else {
         return Err(format!("{names:?}").into());
     };
-    assert!(well_named(fpi, "audit", ".fpi") && well_named(fpk, "audit", ".fpk"));
-    assert!(well_named(of_u_i, "cold", ".fpi") && well_named(of_u_k, "cold", ".fpk"));
+    let (index, flows) = (("index", ".fpi"), ("flows", ".fpk"));
+    assert!(well_named(fpi, "audit", index) && well_named(fpk, "audit", flows));
+    assert!(well_named(of_u_i, "cold", index) && well_named(of_u_k, "cold", flows));
     let size = |name: &str| i64::try_from(store.object(name).len());
     assert_eq!(count(&told, "audit", "packs")?, 1);
     assert_eq!(count(&told, "audit", "flows")?, 2);
