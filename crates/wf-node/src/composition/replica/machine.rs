@@ -225,10 +225,11 @@ impl ReplicatedMachine for Replicas {
 
     fn demote(&self) {
         // Called on every change while this member does not lead.
-        if self.role.follow() {
-            if let Some(router) = self.router.upgrade() {
-                router.workers.follow();
-            }
+        let led = match self.router.upgrade() {
+            Some(router) => router.workers.follow(|| self.role.follow()),
+            None => self.role.follow(),
+        };
+        if led {
             quiet(&self.router);
         }
     }

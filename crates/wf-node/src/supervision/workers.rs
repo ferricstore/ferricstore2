@@ -68,9 +68,15 @@ impl Workers {
         leads
     }
 
-    /// The node leads no more, and keeps none of those it heard of.
-    pub(crate) fn follow(&self) {
-        *self.listed() = Listed::since(self.now().steady_ms);
+    /// Lets the node stop to lead by `end`, which says whether it led. It keeps
+    /// none of those it heard of then, and is done before it can lead again.
+    pub(crate) fn follow(&self, end: impl FnOnce() -> bool) -> bool {
+        let mut listed = self.listed();
+        let led = end();
+        if led {
+            *listed = Listed::since(self.now().steady_ms);
+        }
+        led
     }
 
     /// Answers one command.

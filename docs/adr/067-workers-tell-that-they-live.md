@@ -100,7 +100,8 @@ It is not ownership, as a consumer group has: any worker may still claim any par
 - **What if the leader is cut off?** It may answer until it notices, as with any answer that is not stored. The new
   leader settles.
 - **A leader that follows and leads again** starts with an empty list, so nobody who left meanwhile is still there. It
-  empties the list as it stops leading, so a follower keeps no memory of it, and again under the list's lock as it begins to lead.
+  empties the list as it stops leading, so a follower keeps no memory of it, and again as it begins to lead. Both are one step
+  with the change itself, under the list's lock.
 
 ## Checked
 
