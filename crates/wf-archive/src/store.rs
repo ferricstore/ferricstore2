@@ -26,7 +26,7 @@ use wf_ports::archive::{PackStore, Part, StoreError};
 
 use http::Connector;
 
-/// How long a call may take, retries and all.
+/// How long a write or a delete may take, retries and all.
 const DEADLINE: Duration = Duration::from_secs(600);
 /// How long a call that fails is tried again.
 const RETRY: Duration = Duration::from_secs(60);
@@ -60,17 +60,15 @@ impl Error for OpenError {}
 /// # Errors
 /// What is not such an address.
 pub fn address(url: &str) -> Result<(&str, &str), OpenError> {
-    let wrong = || OpenError(format!("'{url}' is not s3://<bucket>/<prefix>"));
+    // What it is instead is not said: a key may be in it.
+    let wrong = || OpenError("the address is not s3://<bucket>/<prefix>".to_owned());
     let rest = url.strip_prefix("s3://").ok_or_else(wrong)?;
     let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
     let prefix = prefix.trim_end_matches('/');
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-._".contains(&byte);
-    let named = !bucket.is_empty() && bucket.bytes().all(plain);
-    let parts = prefix.is_empty()
-        || prefix
-            .split('/')
-            .all(|part| !part.is_empty() && !matches!(part, "." | "..") && part.bytes().all(plain));
-    (named && parts)
+    let name = |part: &str| !matches!(part, "" | "." | "..") && part.bytes().all(plain);
+    let parts = prefix.is_empty() || prefix.split('/').all(name);
+    (name(bucket) && parts)
         .then_some((bucket, prefix))
         .ok_or_else(wrong)
 }
@@ -108,8 +106,9 @@ impl S3 {
     /// Settings that do not fit together, or no thread.
     pub fn from_env(bucket: &str) -> Result<Self, OpenError> {
         let settings = AmazonS3Builder::from_env().with_bucket_name(bucket);
+        let authorities = std::env::var("SSL_CERT_FILE").ok();
         let connector = Connector {
-            authorities: std::env::var("SSL_CERT_FILE").ok(),
+            authorities: authorities.filter(|file| !file.is_empty()),
         };
         Self::open(settings, connector, RETRY)
     }
@@ -146,8 +145,12 @@ impl S3 {
         })
     }
 
-    /// Waits for `call`, up to [`DEADLINE`] and until the store is closed.
-    fn wait<T>(&self, call: impl Future<Output = Result<T, StoreError>>) -> Result<T, StoreError> {
+    /// Waits for `call`, up to `limit` and until the store is closed.
+    fn wait<T>(
+        &self,
+        limit: Duration,
+        call: impl Future<Output = Result<T, StoreError>>,
+    ) -> Result<T, StoreError> {
         let over = || Err(StoreError::Failed("the archive is closed".to_owned()));
         let Some(runtime) = &self.runtime else {
             return over();
@@ -155,7 +158,7 @@ impl S3 {
         let mut told = self.closed.subscribe();
         runtime.block_on(async {
             let mut closed = Box::pin(told.wait_for(|closed| *closed));
-            let mut call = Box::pin(tokio::time::timeout(DEADLINE, call));
+            let mut call = Box::pin(tokio::time::timeout(limit, call));
             let late = |_| StoreError::Failed("the store did not answer in time".to_owned());
             poll_fn(|cx| match closed.as_mut().poll(cx) {
                 Poll::Ready(_) => Poll::Ready(over()),
@@ -198,13 +201,13 @@ fn failed(error: &object_store::Error) -> StoreError {
     let code = retried.and_then(RetryError::body).and_then(code);
     match (status, code) {
         (_, Some("InvalidObjectState")) => StoreError::Frozen,
-        // A bucket that is not there is answered with the same status.
-        (Some(404), None | Some("NoSuchKey")) => StoreError::Missing,
+        // Where there is no bucket, no role for the instance or no store at all,
+        // the status is the same.
+        (Some(404), Some("NoSuchKey")) => StoreError::Missing,
         (Some(status), code) => {
             let code = code.map_or_else(String::new, |code| format!(" {code}"));
             StoreError::Failed(format!("the store answered {status}{code}"))
         }
-        (None, _) if matches!(error, object_store::Error::NotFound { .. }) => StoreError::Missing,
         (None, _) => {
             let mut last: &(dyn Error + 'static) = error;
             while let Some(source) = last.source() {
@@ -215,8 +218,16 @@ fn failed(error: &object_store::Error) -> StoreError {
     }
 }
 
+/// The object named `name`. Without a name it would be the bucket.
+fn object(name: &str) -> Result<Path, StoreError> {
+    let path = Path::from(name);
+    let named = !path.as_ref().is_empty();
+    let nameless = || StoreError::Failed("an object needs a name".to_owned());
+    named.then_some(path).ok_or_else(nameless)
+}
+
 async fn part(store: AmazonS3, part: Part) -> Result<Vec<u8>, StoreError> {
-    let path = Path::from(part.name);
+    let path = object(&part.name)?;
     let read = match part.range {
         Some(range) => store.get_range(&path, range).await,
         None => match store.get(&path).await {
@@ -227,10 +238,8 @@ async fn part(store: AmazonS3, part: Part) -> Result<Vec<u8>, StoreError> {
     read.map(Vec::from).map_err(|error| failed(&error))
 }
 
-/// Reads `parts`, [`AT_ONCE`] at once.
-async fn all(store: &AmazonS3, parts: &[Part]) -> Vec<Result<Vec<u8>, StoreError>> {
-    let unread = || Err(StoreError::Failed("the read was given up".to_owned()));
-    let mut found: Vec<_> = parts.iter().map(|_| unread()).collect();
+/// Reads `parts` into `found`, [`AT_ONCE`] at once.
+async fn all(store: &AmazonS3, parts: &[Part], found: &mut [Result<Vec<u8>, StoreError>]) {
     let mut waiting = parts.iter().cloned().enumerate();
     let mut reading = JoinSet::new();
     loop {
@@ -241,7 +250,7 @@ async fn all(store: &AmazonS3, parts: &[Part]) -> Vec<Result<Vec<u8>, StoreError
             reading.spawn(async move { (index, read.await) });
         }
         let Some(done) = reading.join_next().await else {
-            return found;
+            return;
         };
         if let Ok((index, read)) = done
             && let Some(slot) = found.get_mut(index)
@@ -253,27 +262,38 @@ async fn all(store: &AmazonS3, parts: &[Part]) -> Vec<Result<Vec<u8>, StoreError
 
 impl PackStore for S3 {
     fn put(&self, name: &str, bytes: Vec<u8>) -> Result<(), StoreError> {
-        let path = Path::from(name);
-        self.wait(async {
+        let path = object(name)?;
+        self.wait(DEADLINE, async {
             let put = self.store.put(&path, bytes.into()).await;
             put.map(drop).map_err(|error| failed(&error))
         })
     }
 
-    fn read(&self, parts: &[Part]) -> Vec<Result<Vec<u8>, StoreError>> {
-        self.wait(async { Ok(all(&self.store, parts).await) })
-            .unwrap_or_else(|error| parts.iter().map(|_| Err(error.clone())).collect())
+    fn read(&self, parts: &[Part], limit: Duration) -> Vec<Result<Vec<u8>, StoreError>> {
+        let unread = || Err(StoreError::Failed("the read was given up".to_owned()));
+        let mut found: Vec<_> = parts.iter().map(|_| unread()).collect();
+        let read = self.wait(limit, async {
+            all(&self.store, parts, &mut found).await;
+            Ok(())
+        });
+        // What came in time is there.
+        if let Err(error) = read {
+            let given_up = found.iter_mut().filter(|part| **part == unread());
+            given_up.for_each(|part| *part = Err(error.clone()));
+        }
+        found
     }
 
     fn delete(&self, name: &str) -> Result<(), StoreError> {
-        let path = Path::from(name);
-        self.wait(async {
-            match self
-                .store
-                .delete(&path)
-                .await
-                .map_err(|error| failed(&error))
-            {
+        let path = object(name)?;
+        self.wait(DEADLINE, async {
+            let mut deleted = self.store.delete(&path).await;
+            // The library does not ask again when a connection ends before its
+            // answer. To delete twice is to delete.
+            if deleted.as_ref().is_err_and(|error| answer(error).is_none()) {
+                deleted = self.store.delete(&path).await;
+            }
+            match deleted.map_err(|error| failed(&error)) {
                 Err(StoreError::Missing) => Ok(()),
                 deleted => deleted,
             }

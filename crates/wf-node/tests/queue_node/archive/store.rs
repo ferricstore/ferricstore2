@@ -108,7 +108,7 @@ impl PackStore for Store {
         Ok(())
     }
 
-    fn read(&self, parts: &[Part]) -> Vec<Result<Vec<u8>, StoreError>> {
+    fn read(&self, parts: &[Part], _limit: Duration) -> Vec<Result<Vec<u8>, StoreError>> {
         let told = self.told();
         let objects = self.objects();
         parts

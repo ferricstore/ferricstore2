@@ -72,7 +72,7 @@ fn a_store_is_asked_over_tls() -> TestResult {
     let (store, bucket) = over_tls(Some(file("ca.crt")))?;
     let object: Vec<u8> = (0..300_000_u32).flat_map(u32::to_be_bytes).collect();
     store.put("a", object.clone())?;
-    assert_eq!(store.read(&[whole("a")]), [Ok(object)]);
+    assert_eq!(store.read(&[whole("a")], SOON), [Ok(object)]);
     assert_eq!(held(&bucket).asked.len(), 2);
     Ok(())
 }

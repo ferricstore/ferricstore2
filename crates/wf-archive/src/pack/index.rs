@@ -135,29 +135,63 @@ impl Index {
         self.blocks.get(block).copied()
     }
 
+    /// The Flows of this key, the newest last. One that changed while its pack
+    /// was written, or whose id was taken again, can be there more than once.
+    ///
+    /// ```
+    /// use wf_archive::pack::Index;
+    ///
+    /// assert!(Index::default().of(b"acme", b"mail-1").is_empty());
+    /// ```
+    #[must_use]
+    pub fn of(&self, partition: &[u8], id: &[u8]) -> &[Entry] {
+        let key = (partition, id);
+        let name = |entry: &Entry| (entry.partition.as_slice(), entry.id.as_slice()).cmp(&key);
+        let from = self.entries.partition_point(|entry| name(entry).is_lt());
+        let to = self.entries.partition_point(|entry| name(entry).is_le());
+        self.entries.get(from..to).unwrap_or_default()
+    }
+
     /// The newest Flow of this key.
     #[must_use]
     pub fn find(&self, partition: &[u8], id: &[u8]) -> Option<&Entry> {
-        let after = self.entries.partition_point(|entry| {
-            (entry.partition.as_slice(), entry.id.as_slice()) <= (partition, id)
-        });
-        let last = self.entries.get(after.checked_sub(1)?)?;
-        (last.partition == partition && last.id == id).then_some(last)
+        self.of(partition, id).last()
     }
 
     /// About how many bytes it takes in memory.
     #[must_use]
     pub fn weight(&self) -> usize {
-        let each = self.entries.iter().map(|entry| {
+        let entries = self.entries.iter().map(|entry| {
             let names = entry.partition.len().saturating_add(entry.id.len());
             names.saturating_add(size_of::<Entry>())
         });
-        each.fold(size_of::<Self>(), usize::saturating_add)
+        let names = self.types.iter().chain(&self.states);
+        let names = names.map(|name| name.len().saturating_add(size_of::<Vec<u8>>()));
+        let blocks = self.blocks.len().saturating_mul(size_of::<Place>());
+        let own = size_of::<Self>().saturating_add(blocks);
+        entries.chain(names).fold(own, usize::saturating_add)
+    }
+
+    /// Whether every entry has its names and its block, and they are in the
+    /// order they are looked up by.
+    fn fits(&self) -> bool {
+        let has = |count: usize, number: u32| usize::try_from(number).is_ok_and(|at| at < count);
+        self.entries.is_sorted_by(|a, b| a.order() <= b.order())
+            && self.entries.iter().all(|entry| {
+                has(self.types.len(), entry.flow_type)
+                    && has(self.states.len(), entry.state)
+                    && has(self.blocks.len(), entry.block)
+            })
     }
 
     /// Adds it to `index`, after the filter.
     pub(super) fn write(&mut self, index: &mut Vec<u8>) -> Result<(), PackError> {
         self.entries.sort_by(|a, b| a.order().cmp(&b.order()));
+        self.write_as_is(index)
+    }
+
+    /// The same, its entries in the order they have.
+    fn write_as_is(&self, index: &mut Vec<u8>) -> Result<(), PackError> {
         let mut raw = Vec::new();
         for names in [&self.types, &self.states] {
             raw.extend_from_slice(&bytes::int(names.len())?.to_be_bytes());
@@ -183,7 +217,7 @@ impl Index {
     pub fn read(index: &[u8]) -> Result<Self, PackError> {
         let rest = index.strip_prefix(&INDEX_MAGIC).ok_or(PackError::Form)?;
         let (rest, _filter) = unframed(rest)?;
-        let (_, entries) = unframed(rest)?;
+        let (after, entries) = unframed(rest)?;
         let raw = zstd_read(entries.stored, entries.length)?;
         let mut reader = Reader(&raw);
         let read = |reader: &mut Reader<'_>| {
@@ -202,7 +236,10 @@ impl Index {
             })
         };
         let found = read(&mut reader).ok_or(PackError::Damaged)?;
-        let whole = reader.0.is_empty();
+        let whole = reader.0.is_empty() && after.is_empty() && found.fits();
         whole.then_some(found).ok_or(PackError::Damaged)
     }
 }
+
+#[cfg(test)]
+mod tests;

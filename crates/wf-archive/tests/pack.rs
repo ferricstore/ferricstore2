@@ -134,7 +134,13 @@ fn of_two_with_one_key_the_newest_is_found() -> TestResult {
     again.finished_at_ms += 1_000;
     again.body = b"changed".to_vec();
     all.insert(0, again.clone());
-    let found = find(&pack(&all)?, &again.partition, &again.id)?;
+    let packed = pack(&all)?;
+    let index = Index::read(&packed.index)?;
+    let both = index.of(&again.partition, &again.id).iter();
+    let both: Vec<u64> = both.map(|entry| entry.finished_at_ms).collect();
+    assert_eq!(both.len(), 2);
+    assert!(both.is_sorted(), "{both:?}");
+    let found = find(&packed, &again.partition, &again.id)?;
     assert_eq!(found, Some(again));
     Ok(())
 }

@@ -54,6 +54,10 @@ pub const INDEX_MAGIC: [u8; 8] = *b"FS2PIDX\x01";
 /// How much a block holds before it is closed: a Flow is never in two.
 pub const BLOCK_BYTES: usize = 64 * 1024;
 
+/// The longest a block or an index can be once it is read: the longest Flow, a
+/// block that was almost full before it, and its names.
+const LONGEST: usize = (1 << 30) + (1 << 20);
+
 /// zstd's level: more saves a few percent for five times the CPU (ADR-068).
 const ZSTD_LEVEL: i32 = 3;
 
@@ -189,7 +193,9 @@ pub fn flow_at(block: &[u8], entry: &Entry) -> Result<Taken, PackError> {
         .and_then(|rest| rest.get(..length))
         .ok_or(PackError::Damaged)?;
     let taken = Taken::read(&mut Reader(flow)).ok_or(PackError::Damaged)?;
-    let same = taken.partition == entry.partition && taken.id == entry.id;
+    let same = taken.partition == entry.partition
+        && taken.id == entry.id
+        && (taken.finished_at_ms, taken.version) == (entry.finished_at_ms, entry.version);
     same.then_some(taken).ok_or(PackError::Damaged)
 }
 
@@ -213,6 +219,9 @@ pub fn flows(data: &[u8], mut each: impl FnMut(Taken)) -> Result<(), PackError> 
 }
 
 fn zstd_read(stored: &[u8], length: usize) -> Result<Vec<u8>, PackError> {
+    if length > LONGEST {
+        return Err(PackError::Damaged);
+    }
     let raw = zstd::bulk::decompress(stored, length).map_err(|_| PackError::Damaged)?;
     (raw.len() == length)
         .then_some(raw)

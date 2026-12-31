@@ -7,7 +7,7 @@ use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hyper::body::{Body, Bytes, Incoming};
 use hyper::client::conn::http1::{SendRequest, handshake};
@@ -35,6 +35,9 @@ const OPEN: Duration = Duration::from_secs(10);
 const ANSWER: Duration = Duration::from_secs(270);
 /// Connections kept to one place.
 const KEPT: usize = 32;
+/// How long one waits for a request at most: what is between the node and the
+/// store forgets it at some point, and does not say so.
+const IDLE: Duration = Duration::from_secs(30);
 
 /// Makes the clients `object_store` asks for: one for the bucket, and one for
 /// where an instance's credentials are.
@@ -48,12 +51,30 @@ impl HttpConnector for Connector {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
         let plain = options.get_config_value(&ClientConfigKey::AllowHttp);
         Ok(HttpClient::new(Http {
-            plain: plain.as_deref() == Some("true"),
+            plain: may_be_plain(plain.as_deref()),
             // Only a connection that needs them says that there are none.
             tls: tls::config(self.authorities.as_deref()),
             open: Mutex::default(),
         }))
     }
+}
+
+/// Whether `word`, the value of `AWS_ALLOW_HTTP`, lets it ask without TLS.
+pub(super) fn may_be_plain(word: Option<&str>) -> bool {
+    let word = word.map(str::to_ascii_lowercase);
+    matches!(word.as_deref(), Some("1" | "true" | "on" | "yes" | "y"))
+}
+
+/// The host of `uri` as it is signed: without who asks, and without the port
+/// that its scheme has anyway.
+pub(super) fn host_of(uri: &Uri) -> Option<String> {
+    let host = uri.host()?;
+    let own = match uri.scheme_str() {
+        Some("https") => 443,
+        _ => 80,
+    };
+    let port = uri.port_u16().filter(|port| *port != own);
+    Some(port.map_or_else(|| host.to_owned(), |port| format!("{host}:{port}")))
 }
 
 type Sender = SendRequest<HttpRequestBody>;
@@ -63,8 +84,9 @@ struct Http {
     /// Whether it may ask without TLS.
     plain: bool,
     tls: Result<Arc<ClientConfig>, String>,
-    /// Open connections that wait for a request, by scheme and authority.
-    open: Mutex<HashMap<String, Vec<Sender>>>,
+    /// Open connections that wait for a request, by scheme and authority, and
+    /// since when.
+    open: Mutex<HashMap<String, Vec<(Instant, Sender)>>>,
 }
 
 impl fmt::Debug for Http {
@@ -93,7 +115,9 @@ fn broken(source: hyper::Error) -> HttpError {
 async fn whole(mut body: Incoming) -> Result<Bytes, HttpError> {
     let mut all = Vec::new();
     while let Some(frame) = poll_fn(|context| Pin::new(&mut body).poll_frame(context)).await {
-        if let Ok(data) = frame.map_err(broken)?.into_data() {
+        // However it broke off, the request had been sent.
+        let cut = |source| HttpError::new(HttpErrorKind::Interrupted, source);
+        if let Ok(data) = frame.map_err(cut)?.into_data() {
             all.extend_from_slice(&data);
         }
     }
@@ -112,18 +136,30 @@ where
 }
 
 impl Http {
-    /// A connection that waits for a request, if one is still open.
-    fn kept(&self, place: &str) -> Option<Sender> {
+    /// The last connection that was put away.
+    fn taken(&self, place: &str) -> Option<Sender> {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         let kept = open.get_mut(place)?;
-        std::iter::from_fn(|| kept.pop()).find(|sender| !sender.is_closed())
+        kept.retain(|(since, _)| since.elapsed() < IDLE);
+        kept.pop().map(|(_, sender)| sender)
+    }
+
+    /// A connection that is open and done with the last request, if there is
+    /// one.
+    async fn kept(&self, place: &str) -> Option<Sender> {
+        loop {
+            let mut sender = self.taken(place)?;
+            if sender.ready().await.is_ok() {
+                return Some(sender);
+            }
+        }
     }
 
     fn keep(&self, place: String, sender: Sender) {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         let kept = open.entry(place).or_default();
         if kept.len() < KEPT && !sender.is_closed() {
-            kept.push(sender);
+            kept.push((Instant::now(), sender));
         }
     }
 
@@ -156,11 +192,10 @@ impl Http {
                 "the store is not asked without TLS: set AWS_ALLOW_HTTP=true",
             ));
         }
-        let authority = parts.uri.authority().ok_or_else(|| invalid("no host"))?;
-        let host = HeaderValue::from_str(authority.as_str());
-        let host = host.map_err(|_| invalid("no host"))?;
-        let place = format!("{secure}/{authority}");
-        let mut sender = match self.kept(&place) {
+        let host = host_of(&parts.uri).ok_or_else(|| invalid("no host"))?;
+        let place = format!("{secure}/{host}");
+        let host = HeaderValue::from_str(&host).map_err(|_| invalid("no host"))?;
+        let mut sender = match self.kept(&place).await {
             Some(sender) => sender,
             None => timeout(OPEN, self.connect(&parts.uri, secure))
                 .await

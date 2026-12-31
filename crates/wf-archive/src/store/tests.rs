@@ -8,11 +8,14 @@ use std::time::Instant;
 use super::*;
 use server::{bucket, held};
 
+mod connections;
 mod tls;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const SECRET: &str = "a-secret-that-no-error-tells";
+/// Longer than any answer takes here.
+const SOON: Duration = Duration::from_secs(20);
 
 /// A small server that speaks as S3 does.
 #[cfg(test)]
@@ -39,6 +42,10 @@ mod server {
         pub(super) asked: Vec<Asked>,
         /// Answers given before any other: a status and a body.
         pub(super) failing: Vec<(u16, String)>,
+        /// Requests of an object that ends so are not answered.
+        pub(super) silent: Option<&'static str>,
+        /// How many requests are answered by the end of their connection.
+        pub(super) hang_up: usize,
         /// Connections taken.
         pub(super) connections: usize,
     }
@@ -109,10 +116,24 @@ mod server {
         }
     }
 
+    /// Whether the next request is answered by the end of its connection.
+    fn hangs_up(bucket: &mut Bucket) -> bool {
+        let left = bucket.hang_up.checked_sub(1);
+        bucket.hang_up = left.unwrap_or(0);
+        left.is_some()
+    }
+
     /// Answers what comes over `stream` until it ends.
     pub(super) fn serve(stream: impl Read + Write, bucket: &Shared) -> std::io::Result<()> {
         let mut reader = BufReader::new(stream);
         while let Some(asked) = next(&mut reader)? {
+            let path = asked.line.split(' ').nth(1).unwrap_or_default();
+            if held(bucket).silent.is_some_and(|end| path.ends_with(end)) {
+                continue;
+            }
+            if hangs_up(&mut held(bucket)) {
+                return Ok(());
+            }
             let (status, headers, body) = answer(&mut held(bucket), &asked);
             held(bucket).asked.push(asked);
             let length = body.len();
@@ -182,7 +203,10 @@ fn an_object_is_written_read_in_parts_and_deleted() -> TestResult {
         name: name.to_owned(),
         range: Some(range),
     };
-    let read = store.read(&[part(2..5), whole(name), whole("prod/none"), part(9..10)]);
+    let read = store.read(
+        &[part(2..5), whole(name), whole("prod/none"), part(9..10)],
+        SOON,
+    );
     let expected = [
         Ok(b"234".to_vec()),
         Ok(b"0123456789".to_vec()),
@@ -192,7 +216,7 @@ fn an_object_is_written_read_in_parts_and_deleted() -> TestResult {
     assert_eq!(read, expected);
     store.delete(name)?;
     store.delete(name)?;
-    assert_eq!(store.read(&[whole(name)]), [Err(StoreError::Missing)]);
+    assert_eq!(store.read(&[whole(name)], SOON), [Err(StoreError::Missing)]);
     assert!(held(&bucket).objects.is_empty());
     Ok(())
 }
@@ -242,7 +266,7 @@ fn a_refusal_tells_its_code_and_nothing_of_the_keys() -> TestResult {
     assert_eq!(format!("{store:?}"), "S3");
     let frozen = "<Error><Code>InvalidObjectState</Code></Error>".to_owned();
     held(&bucket).failing = vec![(403, frozen)];
-    assert_eq!(store.read(&[whole("a")]), [Err(StoreError::Frozen)]);
+    assert_eq!(store.read(&[whole("a")], SOON), [Err(StoreError::Frozen)]);
     Ok(())
 }
 
@@ -256,7 +280,7 @@ fn a_bucket_that_is_not_there_is_a_failure() -> TestResult {
     held(&bucket).failing = vec![(404, body); 3];
     let failed = StoreError::Failed("the store answered 404 NoSuchBucket".to_owned());
     assert_eq!(store.put("a", Vec::new()), Err(failed.clone()));
-    assert_eq!(store.read(&[whole("a")]), [Err(failed.clone())]);
+    assert_eq!(store.read(&[whole("a")], SOON), [Err(failed.clone())]);
     assert_eq!(store.delete("a"), Err(failed));
     Ok(())
 }
@@ -302,10 +326,29 @@ fn a_call_that_waits_ends_when_the_store_is_closed() -> TestResult {
     // And so does every later one.
     assert_eq!(store.put("b", Vec::new()), closed);
     assert_eq!(store.delete("a"), closed);
-    assert_eq!(store.read(&[whole("a")]), [closed.map(|()| Vec::new())]);
+    assert_eq!(
+        store.read(&[whole("a")], SOON),
+        [closed.map(|()| Vec::new())]
+    );
     let took = closing.elapsed();
     assert!(took < Duration::from_secs(5), "after {took:?}");
     drop(connection);
+    Ok(())
+}
+
+/// The time to read is the caller's; what came within it is told.
+#[test]
+fn a_part_that_takes_too_long_does_not_cost_the_others() -> TestResult {
+    let (address, bucket) = bucket()?;
+    let store = store(address)?;
+    store.put("a", b"1".to_vec())?;
+    held(&bucket).silent = Some("/b");
+    let started = Instant::now();
+    let read = store.read(&[whole("b"), whole("a")], Duration::from_millis(500));
+    let late = StoreError::Failed("the store did not answer in time".to_owned());
+    assert_eq!(read, [Err(late), Ok(b"1".to_vec())]);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(3), "after {took:?}");
     Ok(())
 }
 
@@ -331,7 +374,7 @@ fn connections_are_kept_for_the_next_request() -> TestResult {
     store.put("a", b"1".to_vec())?;
     let parts: Vec<Part> = (0..200).map(|_| whole("a")).collect();
     for _ in 0..3 {
-        let read = store.read(&parts);
+        let read = store.read(&parts, SOON);
         assert_eq!(read.len(), 200);
         assert!(read.iter().all(|read| *read == Ok(b"1".to_vec())));
     }
@@ -339,23 +382,4 @@ fn connections_are_kept_for_the_next_request() -> TestResult {
     assert!(connections <= AT_ONCE + 1, "{connections}");
     assert_eq!(held(&bucket).asked.len(), 601);
     Ok(())
-}
-
-#[test]
-fn an_address_is_a_bucket_and_a_prefix() {
-    let told = |url| address(url).ok();
-    assert_eq!(told("s3://flows/a/b/"), Some(("flows", "a/b")));
-    assert_eq!(told("s3://flows/"), Some(("flows", "")));
-    for url in [
-        "flows",
-        "s3://",
-        "s3:///a",
-        "https://flows/a",
-        "s3://flows/a//b",
-        "s3://flows/../b",
-        "s3://flows/a b",
-        "s3://key:secret@flows/a",
-    ] {
-        assert_eq!(told(url), None, "{url}");
-    }
 }

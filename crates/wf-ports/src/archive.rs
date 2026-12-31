@@ -2,12 +2,13 @@
 //! writes an object whole, reads a part of one and deletes one by its name.
 //!
 //! ```
+//! use std::time::Duration;
 //! use wf_ports::archive::{PackStore, Part, StoreError};
 //!
 //! /// The first bytes of an object, or nothing when it is not there.
 //! fn begins(store: &dyn PackStore, name: &str) -> Result<Option<Vec<u8>>, StoreError> {
 //!     let part = Part { name: name.to_owned(), range: Some(0..8) };
-//!     match store.read(&[part]).pop() {
+//!     match store.read(&[part], Duration::from_secs(10)).pop() {
 //!         Some(Err(StoreError::Missing)) | None => Ok(None),
 //!         Some(read) => read.map(Some),
 //!     }
@@ -16,6 +17,7 @@
 
 use std::fmt;
 use std::ops::Range;
+use std::time::Duration;
 
 /// Why an object was not written, read or deleted.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,8 +61,9 @@ pub trait PackStore: Send + Sync {
     /// The store's. The object may be there all the same.
     fn put(&self, name: &str, bytes: Vec<u8>) -> Result<(), StoreError>;
 
-    /// Reads several parts at once; the answers are in their order.
-    fn read(&self, parts: &[Part]) -> Vec<Result<Vec<u8>, StoreError>>;
+    /// Reads several parts at once; the answers are in their order. A part that
+    /// did not come within `limit` failed.
+    fn read(&self, parts: &[Part], limit: Duration) -> Vec<Result<Vec<u8>, StoreError>>;
 
     /// Deletes an object. One that is not there is deleted.
     ///
