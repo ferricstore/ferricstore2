@@ -25,6 +25,7 @@ pub(super) use attached::{attach, requested_refs};
 pub(crate) use held::Held;
 pub(super) use held::check_slot;
 pub(super) use payload_ref::payload_ref_of;
+pub(crate) use read::Unread;
 pub(super) use read::{auto_for_tag, owner_of};
 pub(super) use versions::{
     EncodedValueCache, ValueCache, hydrate_encoded_values, version_bytes, with_values,

@@ -15,13 +15,17 @@ use super::super::key::KeyRef;
 use super::super::records::Placed;
 pub(super) use extract::ReadOutcome;
 pub(in super::super) use extract::owner_of;
-use extract::{extract_from_entry, outcome_from_bytes, outcome_to_term};
+use extract::{extract_from_entry, outcome_from_bytes, outcome_to_term, read_at};
 
 struct PendingCold {
     slot: usize,
     reference: Vec<u8>,
     target: ValueRef,
 }
+
+/// A value that is here and cannot be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Unread;
 
 /// What the hash tag of an auto bucket starts with.
 const AUTO: &[u8] = b"fa:";
@@ -81,7 +85,23 @@ impl ShardState {
     ) -> Option<Vec<u8>> {
         match self.read_one(now, reference, u64::MAX) {
             ReadOutcome::Bytes(bytes) => Some(bytes),
-            ReadOutcome::Missing | ReadOutcome::Omitted(_) => None,
+            ReadOutcome::Missing | ReadOutcome::Unread | ReadOutcome::Omitted(_) => None,
+        }
+    }
+
+    /// The bytes behind `reference`, `None` when there are none.
+    ///
+    /// # Errors
+    /// They are here and cannot be read.
+    pub(in crate::supervision::shard::state) fn stored_value(
+        &mut self,
+        now: u64,
+        reference: &[u8],
+    ) -> Result<Option<Vec<u8>>, Unread> {
+        match self.read_one(now, reference, u64::MAX) {
+            ReadOutcome::Bytes(bytes) => Ok(Some(bytes)),
+            ReadOutcome::Missing => Ok(None),
+            ReadOutcome::Unread | ReadOutcome::Omitted(_) => Err(Unread),
         }
     }
 
@@ -99,11 +119,27 @@ impl ShardState {
                     outcome_from_bytes(&shared.bytes, max_bytes)
                 });
         }
-        if let Some(outcome) = self.read_owned_single(&parsed.tag, &parsed.target, max_bytes) {
-            return outcome;
+        let owned = self.read_owned_single(&parsed.tag, &parsed.target, max_bytes);
+        self.or_moved(owned, reference, max_bytes)
+    }
+
+    /// What reading a value at its owner came to; when it gave none, the value
+    /// the owner's removal moved here because others hold it (G10).
+    fn or_moved(
+        &self,
+        owned: Option<ReadOutcome>,
+        reference: &[u8],
+        max_bytes: u64,
+    ) -> ReadOutcome {
+        let unread = match owned {
+            None => ReadOutcome::Missing,
+            Some(ReadOutcome::Unread) => ReadOutcome::Unread,
+            Some(outcome) => return outcome,
+        };
+        match self.moved_shared(reference, max_bytes) {
+            ReadOutcome::Missing => unread,
+            moved => moved,
         }
-        // A value its owner's removal moved here because others hold it (G10).
-        self.moved_shared(reference, max_bytes)
     }
 
     fn read_owned_single(
@@ -127,23 +163,20 @@ impl ShardState {
                     let mut reader = self.cold.reader.borrow_mut();
                     return extract_from_entry(&entry, &defaults, &mut reader, target, max_bytes);
                 }
-                let extracted = self
+                let read = self
                     .cold
                     .reader
                     .borrow_mut()
-                    .read_with(loc, |bytes| extract_cold_value(bytes, target, max_bytes))
-                    .ok()
-                    .flatten()?;
-                match extracted {
+                    .read_with(loc, |bytes| extract_cold_value(bytes, target, max_bytes));
+                let Ok(extracted) = read else {
+                    return Some(ReadOutcome::Unread);
+                };
+                match extracted? {
                     ExtractedValue::Bytes(bytes) => Some(ReadOutcome::Bytes(bytes)),
                     ExtractedValue::Omitted(size) => Some(ReadOutcome::Omitted(size)),
-                    ExtractedValue::OnDisk(val_loc) => self
-                        .cold
-                        .reader
-                        .borrow_mut()
-                        .read_with(val_loc, <[u8]>::to_vec)
-                        .ok()
-                        .map(ReadOutcome::Bytes),
+                    ExtractedValue::OnDisk(place) => {
+                        Some(read_at(&mut self.cold.reader.borrow_mut(), place))
+                    }
                 }
             }
         }
@@ -257,8 +290,8 @@ impl ShardState {
         max_bytes: u64,
     ) -> ReadOutcome {
         let mut reader = self.cold.reader.borrow_mut();
-        extract_from_entry(entry, defaults, &mut reader, target, max_bytes)
-            .unwrap_or_else(|| self.moved_shared(reference, max_bytes))
+        let owned = extract_from_entry(entry, defaults, &mut reader, target, max_bytes);
+        self.or_moved(owned, reference, max_bytes)
     }
 
     fn finish_cold_mget(

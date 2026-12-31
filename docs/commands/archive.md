@@ -48,7 +48,7 @@ FLOW.ARCHIVE.STATUS
 | `begun` | packs being written, or left unfinished; the node deletes those |
 | `waiting`, `waiting_bytes` | the Flows that wait, and what they take on disk |
 | `waiting_since_ms` | when the retention of the first of them ended |
-| `unreadable` | those of them that cannot be read, because their file is damaged: they stay on the node |
+| `unreadable` | those of them that cannot be read, because their file is damaged or that of a value they refer to: they stay on the node |
 
 ```fs
 > ["FLOW.POLICY.SET", "invoice", "ARCHIVE", "audit"]

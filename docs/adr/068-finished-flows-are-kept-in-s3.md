@@ -69,7 +69,7 @@ about 700 MB/s of one core. So: **64 KiB blocks, level 3, in the order they come
 9. **While the store cannot be reached, Flows wait** and use memory and disk as before their retention ended. The guards for
    both (ADR-054, ADR-057) bound it, as for anything else. `FLOW.ARCHIVE.STATUS` tells how many wait, since when, and the last error; the log warns, and
    the metrics page has it. The same holds for a class that a policy names and the node does not have any more.
-   **A Flow whose file is damaged stays**, is counted as unreadable, and is looked at again once per `MAX_WAIT`; it does not hold up the others.
+   **A Flow whose file is damaged stays**, or that of a value it refers to, is counted as unreadable, and is looked at again once per `MAX_WAIT`; it does not hold up the others.
 
 **Which packs there are**
 
@@ -182,6 +182,8 @@ a wrong key each told as what they are.
 - The policy's key, setting aside, the registry, a Flow's body, the archiver and `STATUS`: each test failed on functions that did nothing, or on a node
   without the feature, before the code. Of the archiver's: 13 of 13.
 - Written with or after the code: when a pack is due, the names, a new Flow with the id of one that is in a pack, and a leader that lost its group.
+- Found while step 3 was written, each with a test that failed first: a value that a Flow refers to was left out of the pack when it was no text, a map or a number,
+  or when it was there and could not be read. In both cases the Flow went, and the value with it.
 - Found by a test that failed on the code itself: a waiting Flow that went to disk was still counted with no bytes, so a pack was not closed at 64 MiB; and a member's stop waited
   for the call the archiver was in, up to ten minutes. On the way, and older than this: the shards of a follower but the first did not have the policies, so
   `FLOW.ATTRIBUTES` there left Flows out. It is a fix of its own.

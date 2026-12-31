@@ -10,10 +10,10 @@ use wf_node::composition::{ArchiveConfig, ArchiveStanding};
 use super::super::aside::has;
 use super::super::status::{count, until};
 use super::super::{
-    Store, TestResult, archive, archiving, at_once, directory, field, finish, open, policy, run,
-    text,
+    Store, TestResult, archive, archiving, at_once, directory, field, finish, finish_in, map, open,
+    policy, run, text,
 };
-use super::{ids, packed, until_packed, waiting};
+use super::{ids, packed, until_on_disk, until_packed, waiting};
 
 #[test]
 fn while_the_store_is_down_flows_wait() -> TestResult {
@@ -191,14 +191,10 @@ fn a_new_flow_of_the_same_id_stays() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn a_flow_that_cannot_be_read_stays_and_the_others_go() -> TestResult {
-    let path = directory("archive-damaged")?;
-    let store = Arc::new(Store::default());
-    waiting(&path, &store, &["a", "damaged", "z"])?;
-    // Each is in a cold file, which a snapshot names; one byte of one of them
-    // is turned.
-    let node = open(&path, 2)?;
+/// Has the Flows in cold files, which a snapshot names, and turns one byte of
+/// the one that `text` is of.
+fn damage(path: &std::path::Path, text: &[u8]) -> TestResult {
+    let node = open(path, 2)?;
     node.snapshot()?;
     drop(node);
     let mut turned = 0;
@@ -208,8 +204,7 @@ fn a_flow_that_cannot_be_read_stays_and_the_others_go() -> TestResult {
             continue;
         }
         let mut bytes = std::fs::read(&file)?;
-        let id = b"damaged";
-        let at = bytes.windows(id.len()).position(|part| part == id);
+        let at = bytes.windows(text.len()).position(|part| part == text);
         if let Some(byte) = at.and_then(|at| bytes.get_mut(at)) {
             *byte ^= 0xff;
             turned += 1;
@@ -217,6 +212,15 @@ fn a_flow_that_cannot_be_read_stays_and_the_others_go() -> TestResult {
         }
     }
     assert_eq!(turned, 1);
+    Ok(())
+}
+
+#[test]
+fn a_flow_that_cannot_be_read_stays_and_the_others_go() -> TestResult {
+    let path = directory("archive-damaged")?;
+    let store = Arc::new(Store::default());
+    waiting(&path, &store, &["a", "damaged", "z"])?;
+    damage(&path, b"damaged")?;
     let node = at_once(&path, &store)?;
     let told = until(&node, |told| {
         Ok(count(told, "audit", "flows")? == 2 && count(told, "audit", "unreadable")? == 1)
@@ -229,5 +233,36 @@ fn a_flow_that_cannot_be_read_stays_and_the_others_go() -> TestResult {
     let told = until(&node, |_| Ok(true))?;
     assert_eq!(count(&told, "audit", "packs")?, 1);
     assert_eq!(count(&told, "audit", "begun")?, 0);
+    Ok(())
+}
+
+/// A value that is there and cannot be read is not one that is gone: its Flow
+/// stays, for a pack without it would lose it.
+#[test]
+fn a_flow_stays_while_a_value_it_refers_to_cannot_be_read() -> TestResult {
+    let path = directory("archive-damaged-value")?;
+    let store = Arc::new(Store::default());
+    let node = archiving(&path, &store)?;
+    policy(&node, "t", text("audit"))?;
+    finish(&node, "of-the-value", "owner", 3_600_000)?;
+    let of = [("id", text("owner")), ("partition_key", text("p"))];
+    let reference = field(&run(&node, "FLOW.GET", &of)??, "result_ref");
+    let more = [
+        ("value_refs", map(&[("came", reference)])),
+        ("retention_ttl_ms", Term::Int(1)),
+    ];
+    finish_in(&node, "t", ("p", "refers"), &more)?;
+    finish(&node, "t", "a", 1)?;
+    until_on_disk(&node, 2)?;
+    drop(node);
+    damage(&path, b"of-the-value")?;
+    let node = at_once(&path, &store)?;
+    let told = until(&node, |told| {
+        Ok(count(told, "audit", "flows")? == 1 && count(told, "audit", "waiting")? < 2)
+    })?;
+    assert_eq!(count(&told, "audit", "waiting")?, 1, "{told:?}");
+    assert_eq!(ids(&packed(&store, "audit")?), ["a"]);
+    assert!(has(&node, "refers")?);
+    until(&node, |told| Ok(count(told, "audit", "unreadable")? == 1))?;
     Ok(())
 }

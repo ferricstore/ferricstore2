@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use wf_application::commands::flow::Term;
 use wf_application::commands::flow::archive::pack::Stored;
 use wf_application::commands::queue::ServiceError;
 use wf_archive::pack::{About, Flow, Packed as Objects, Packer, Summary};
@@ -19,7 +18,7 @@ use crate::composition::schedule::wall_ms;
 use crate::composition::uuid;
 use crate::supervision::shard::state::PackChange;
 use crate::supervision::shard::state::archive::{
-    self as aside, Ends, Image, Imaged, Most, Packed, Taken,
+    self as aside, Ends, Image, Imaged, Most, Packed, Taken, Value,
 };
 use crate::supervision::shard::{ArchiveOp, Done, Request};
 
@@ -54,9 +53,6 @@ pub(super) enum Ended {
     Stopped,
     Failed(String),
 }
-
-/// The reference of a value and its bytes.
-type Value = (Vec<u8>, Vec<u8>);
 
 /// What a job is done with.
 pub(super) struct Job<'a> {
@@ -118,10 +114,10 @@ impl Job<'_> {
     }
 
     /// What shard `index` answers; the node's stop ends the wait for it.
-    fn ask<T: Send + 'static>(
+    pub(super) fn archive<T: Send + 'static>(
         &self,
         index: usize,
-        make: impl FnOnce(Done<T>) -> Request,
+        make: impl FnOnce(Done<T>) -> ArchiveOp,
     ) -> Result<T, Ended> {
         self.going()?;
         let (sender, answers) = mpsc::channel();
@@ -129,7 +125,7 @@ impl Job<'_> {
             // Nobody waits any more when the node stops.
             let _told = sender.send(answer);
         }));
-        self.router.send(index, request);
+        self.router.send(index, Request::Archive(request));
         let asked = Instant::now();
         loop {
             match answers.recv_timeout(LOOK) {
@@ -138,14 +134,6 @@ impl Job<'_> {
                 Err(_) => return Err(self.failed(format!("shard {index} did not answer"))),
             }
         }
-    }
-
-    pub(super) fn archive<T: Send + 'static>(
-        &self,
-        index: usize,
-        make: impl FnOnce(Done<T>) -> ArchiveOp,
-    ) -> Result<T, Ended> {
-        self.ask(index, |done| Request::Archive(make(done)))
     }
 
     /// Changes which packs there are.
@@ -157,29 +145,18 @@ impl Job<'_> {
         answer.map_err(|error| self.failed(error.to_string()))
     }
 
-    /// The bytes of the values `refs` name, those that are still there.
-    fn values(&self, index: usize, refs: &[Vec<u8>]) -> Result<Vec<Value>, Ended> {
+    /// The values `refs` name, those that are not gone; `None` when one of them
+    /// cannot be read.
+    fn values(&self, index: usize, refs: Vec<Vec<u8>>) -> Result<Option<Vec<Value>>, Ended> {
         if refs.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
-        let asked = refs.iter().cloned().enumerate().collect();
-        let answers = self.ask(index, |done| Request::ValueRead {
-            refs: asked,
-            reader: None,
-            max_bytes: u64::MAX,
-            done,
-        })?;
-        let mut values = Vec::new();
-        for (position, value) in answers {
-            if let (Term::Bin(bytes), Some(reference)) = (value, refs.get(position)) {
-                values.push((reference.clone(), bytes));
-            }
-        }
-        Ok(values)
+        let values = self.archive(index, |done| ArchiveOp::Values { refs, done })?;
+        Ok(values.ok())
     }
 
     /// Puts a Flow of shard `index` in the pack; `false` when `image` is not
-    /// its own, or not whole.
+    /// its own, or not whole, or a value it refers to cannot be read.
     fn pack(
         &self,
         index: usize,
@@ -190,7 +167,9 @@ impl Job<'_> {
         let Some(about) = aside::about(image).filter(|about| about.key == flow.key) else {
             return Ok(false);
         };
-        let values = self.values(index, &about.refs)?;
+        let Some(values) = self.values(index, about.refs)? else {
+            return Ok(false);
+        };
         let level = self.router.level.get();
         let body = aside::body(level, image, &values).filter(|body| body.len() <= LONGEST);
         let Some(body) = body else {

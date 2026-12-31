@@ -8,7 +8,7 @@ mod group;
 use std::sync::Arc;
 use std::time::Duration;
 
-use wf_application::commands::flow::Term;
+use wf_application::commands::flow::{Term, value_codec};
 use wf_archive::pack::{self, Taken};
 use wf_node::composition::{ArchiveConfig, QueueNode};
 
@@ -157,6 +157,50 @@ fn what_waits_goes_into_a_pack_with_all_a_read_could_tell() -> TestResult {
     value.extend(&reference);
     value.extend(b"\0\0\0\x06a list");
     assert!(refers.body.ends_with(&value), "{:?}", refers.body);
+    Ok(())
+}
+
+/// A value that is no text is kept as the node had it: a map, a number,
+/// and bytes that begin as the node marks what is no text.
+#[test]
+fn a_pack_has_values_of_every_kind_that_a_flow_refers_to() -> TestResult {
+    let path = directory("archive-packs-values")?;
+    let store = Arc::new(Store::default());
+    let node = at_once(&path, &store)?;
+    policy(&node, "t", text("audit"))?;
+    let values = [
+        ("address", map(&[("city", text("Haifa"))])),
+        ("count", Term::Int(7)),
+        ("odd", Term::Bin(b"\xF7FT is text".to_vec())),
+    ];
+    let mut refs = Vec::new();
+    for (name, value) in &values {
+        let put = [("value", value.clone()), ("partition_key", text("p"))];
+        let reference = field(&run(&node, "FLOW.VALUE.PUT", &put)??, "ref");
+        refs.push((*name, reference));
+    }
+    let more = [
+        ("value_refs", map(&refs)),
+        ("retention_ttl_ms", Term::Int(1)),
+    ];
+    finish_in(&node, "t", ("p", "refers"), &more)?;
+    until_packed(&node, "audit", 1)?;
+    let flows = packed(&store, "audit")?;
+    let [flow] = flows.as_slice() else {
+        return Err(format!("{flows:?}").into());
+    };
+    let mut expected = vec![0, 0, 0, 3];
+    for ((_, value), (_, reference)) in values.iter().zip(&refs) {
+        let Term::Bin(reference) = reference else {
+            return Err("no reference".into());
+        };
+        let bytes = value_codec::store(value).ok_or("no stored form")?;
+        for part in [reference, &bytes] {
+            expected.extend(u32::try_from(part.len())?.to_be_bytes());
+            expected.extend(part);
+        }
+    }
+    assert!(flow.body.ends_with(&expected), "{:?}", flow.body);
     Ok(())
 }
 

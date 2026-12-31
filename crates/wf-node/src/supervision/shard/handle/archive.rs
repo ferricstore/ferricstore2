@@ -9,8 +9,8 @@ use wf_application::commands::queue::ServiceError;
 use super::super::super::completer::Finish;
 use super::super::Done;
 use super::super::command::RoundLog;
-use super::super::state::archive::{Ends, Most, Packed, Taken, Waiting};
-use super::super::state::{PackChange, ShardState};
+use super::super::state::archive::{Ends, Most, Packed, Taken, Value, Waiting};
+use super::super::state::{PackChange, ShardState, Unread};
 
 /// One request of the archiver.
 pub(crate) enum ArchiveOp {
@@ -25,6 +25,11 @@ pub(crate) enum ArchiveOp {
         most: Most,
         done: Done<Vec<Taken>>,
     },
+    /// Reads the values these references name, those that are not gone.
+    Values {
+        refs: Vec<Vec<u8>>,
+        done: Done<Result<Vec<Value>, Unread>>,
+    },
     /// Removes those of these Flows that are still what a stored pack has.
     Remove { packed: Vec<Packed>, done: Done<()> },
     /// Changes which packs there are, on shard 0.
@@ -32,10 +37,11 @@ pub(crate) enum ArchiveOp {
 }
 
 impl ArchiveOp {
-    /// The Flows it changes.
+    /// The Flows it changes and the values it reads.
     pub(crate) const fn weight(&self) -> usize {
         match self {
             Self::Remove { packed, .. } => packed.len(),
+            Self::Values { refs, .. } => refs.len(),
             Self::Waiting { .. } | Self::Take { .. } | Self::Pack { .. } => 1,
         }
     }
@@ -44,6 +50,7 @@ impl ArchiveOp {
         match self {
             Self::Waiting { done } => done(Err(error)),
             Self::Take { done, .. } => done(Err(error)),
+            Self::Values { done, .. } => done(Err(error)),
             Self::Remove { done, .. } | Self::Pack { done, .. } => done(Err(error)),
         }
     }
@@ -69,6 +76,10 @@ pub(super) fn handle(
         } => {
             let taken = state.take_aside(&class, after, most);
             Finish::boxed(move |durable| done(durable.map(|()| taken)))
+        }
+        ArchiveOp::Values { refs, done } => {
+            let values = state.values_of(now, refs);
+            Finish::boxed(move |durable| done(durable.map(|()| values)))
         }
         ArchiveOp::Remove { packed, done } => {
             log.extend(state.remove_packed(now, packed));

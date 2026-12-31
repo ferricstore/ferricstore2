@@ -8,6 +8,7 @@ use wf_domain::workflow::Outcome;
 use wf_storage::cold::Location;
 
 use super::cold::settle;
+use super::value::Unread;
 use super::{Key, Logged, Parts, ShardState, flow_key};
 
 mod body;
@@ -49,6 +50,9 @@ pub(crate) enum Imaged {
     Cold(Location),
     Version(u64),
 }
+
+/// The reference of a value and its bytes, as they are stored.
+pub(crate) type Value = (Vec<u8>, Vec<u8>);
 
 /// How much is taken at once.
 #[derive(Clone, Copy, Debug)]
@@ -142,6 +146,21 @@ impl ShardState {
             Some(Image::Here(entry.record.version(), bytes))
         });
         (written.unwrap_or(Image::Lost), u64::MAX)
+    }
+
+    /// The values `refs` name, those that are not gone. A client gets a value as
+    /// it sent it; a pack has it as it is stored.
+    ///
+    /// # Errors
+    /// One of them is here and cannot be read.
+    pub(crate) fn values_of(&mut self, now: u64, refs: Vec<Vec<u8>>) -> Result<Vec<Value>, Unread> {
+        let mut values = Vec::with_capacity(refs.len());
+        for reference in refs {
+            if let Some(bytes) = self.stored_value(now, &reference)? {
+                values.push((reference, bytes));
+            }
+        }
+        Ok(values)
     }
 
     /// Whether the Flow is still the one a pack has: finished, and its image the

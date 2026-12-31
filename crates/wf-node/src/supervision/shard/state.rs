@@ -73,6 +73,7 @@ pub(crate) use packs::PackChange;
 pub(crate) use policy::{PolicyCommand, PolicyReply};
 pub(crate) use schedule::{ScheduleOp, ScheduleReply};
 pub(crate) use users::{LoginChange, Revoked, UserChange};
+pub(crate) use value::Unread;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

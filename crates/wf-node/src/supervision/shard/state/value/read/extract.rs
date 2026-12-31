@@ -9,8 +9,11 @@ use wf_storage::cold::{ColdReader, Location};
 
 use super::super::super::Entry;
 
+/// What became of a read.
 pub(in super::super) enum ReadOutcome {
     Missing,
+    /// The value is here and its file does not give it.
+    Unread,
     Bytes(Vec<u8>),
     Omitted(u64),
 }
@@ -26,58 +29,55 @@ pub(super) fn outcome_from_bytes(bytes: &[u8], max_bytes: u64) -> ReadOutcome {
 
 pub(super) fn outcome_to_term(reference: &[u8], outcome: ReadOutcome, max_bytes: u64) -> Term {
     match outcome {
-        ReadOutcome::Missing => Term::Nil,
+        ReadOutcome::Missing | ReadOutcome::Unread => Term::Nil,
         ReadOutcome::Omitted(size) => value::omitted_term(reference, size),
         ReadOutcome::Bytes(bytes) => value::read_term_owned(reference, Some(bytes), max_bytes),
     }
 }
 
-fn read_flow_value(
-    reader: &mut ColdReader,
-    value: &FlowValue,
-    max_bytes: u64,
-) -> Option<ReadOutcome> {
+/// The value at `place`.
+pub(super) fn read_at(reader: &mut ColdReader, place: Location) -> ReadOutcome {
+    reader
+        .read_with(place, <[u8]>::to_vec)
+        .map_or(ReadOutcome::Unread, ReadOutcome::Bytes)
+}
+
+fn read_flow_value(reader: &mut ColdReader, value: &FlowValue, max_bytes: u64) -> ReadOutcome {
     let size = u64::try_from(value.len()).unwrap_or(u64::MAX);
     if size > max_bytes {
-        return Some(ReadOutcome::Omitted(size));
+        return ReadOutcome::Omitted(size);
     }
     match value {
-        FlowValue::Bytes(bytes) => Some(ReadOutcome::Bytes(bytes.clone())),
-        FlowValue::OnDisk(place) => reader
-            .read_with(
-                Location {
-                    file: place.file,
-                    offset: place.offset,
-                    length: place.length,
-                },
-                <[u8]>::to_vec,
-            )
-            .ok()
-            .map(ReadOutcome::Bytes),
+        FlowValue::Bytes(bytes) => ReadOutcome::Bytes(bytes.clone()),
+        FlowValue::OnDisk(place) => read_at(
+            reader,
+            Location {
+                file: place.file,
+                offset: place.offset,
+                length: place.length,
+            },
+        ),
     }
 }
 
-fn read_retained(reader: &mut ColdReader, kept: &Retained, max_bytes: u64) -> Option<ReadOutcome> {
+fn read_retained(reader: &mut ColdReader, kept: &Retained, max_bytes: u64) -> ReadOutcome {
     let size = match kept {
         Retained::Bytes(bytes) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
         Retained::Stored(stored) => u64::from(stored.length),
     };
     if size > max_bytes {
-        return Some(ReadOutcome::Omitted(size));
+        return ReadOutcome::Omitted(size);
     }
     match kept {
-        Retained::Bytes(bytes) => Some(ReadOutcome::Bytes(bytes.clone())),
-        Retained::Stored(stored) => reader
-            .read_with(
-                Location {
-                    file: stored.file,
-                    offset: stored.offset,
-                    length: stored.length,
-                },
-                <[u8]>::to_vec,
-            )
-            .ok()
-            .map(ReadOutcome::Bytes),
+        Retained::Bytes(bytes) => ReadOutcome::Bytes(bytes.clone()),
+        Retained::Stored(stored) => read_at(
+            reader,
+            Location {
+                file: stored.file,
+                offset: stored.offset,
+                length: stored.length,
+            },
+        ),
     }
 }
 
@@ -98,11 +98,11 @@ pub(super) fn extract_from_entry(
                 _ => (record.error(), meta.error_version),
             };
             if stored == *version {
-                current.and_then(|value| read_flow_value(reader, value, max_bytes))
+                current.map(|value| read_flow_value(reader, value, max_bytes))
             } else {
                 // A replaced version (ADR-016 phase C), on disk or not.
                 meta.retained(*kind, b"", *version)
-                    .and_then(|kept| read_retained(reader, kept, max_bytes))
+                    .map(|kept| read_retained(reader, kept, max_bytes))
             }
         }
         ValueRef::Named { name, version, .. } => {
@@ -118,7 +118,7 @@ pub(super) fn extract_from_entry(
                 }
                 _ => meta
                     .retained(RETAINED_NAMED, name, *version)
-                    .and_then(|kept| read_retained(reader, kept, max_bytes)),
+                    .map(|kept| read_retained(reader, kept, max_bytes)),
             }
         }
         ValueRef::Shared => None,

@@ -74,7 +74,7 @@ impl ShardState {
             match self.read_one(now, &reference, limit) {
                 ReadOutcome::Bytes(bytes) => brought.push((name, value_codec::load(&bytes))),
                 ReadOutcome::Omitted(size) => omitted.push((name, size)),
-                ReadOutcome::Missing => {}
+                ReadOutcome::Missing | ReadOutcome::Unread => {}
             }
         }
         add_to(&mut fields, "values", Term::Map(brought));
