@@ -119,10 +119,9 @@ impl Turns {
         if !over.timed_out() {
             return Some(self.taken(state, who));
         }
-        // It is nobody's next any more, if it was this one's.
+        // It was not this one's next, or it would not have waited on.
         state.erases = false;
         state.waits.erase = false;
-        state.next = None;
         drop(state);
         self.over.notify_all();
         None
@@ -203,5 +202,13 @@ mod tests {
         assert!(turn.is_some() && turns.erase(LONG).is_none());
         drop(turn);
         assert!(turns.erase(LONG).is_some());
+    }
+
+    #[test]
+    fn an_erase_that_gives_up_takes_nobody_s_turn() {
+        let turns = Turns::default();
+        turns.state().next = Some(Who::Archiver);
+        assert!(turns.erase(Duration::from_millis(1)).is_none());
+        assert_eq!(turns.state().next, Some(Who::Archiver));
     }
 }

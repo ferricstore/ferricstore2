@@ -149,16 +149,18 @@ impl Job<'_> {
     }
 
     /// Deletes what there is of the packs that were begun and will not be
-    /// stored: those of `tried`, which this node began itself or gave up, and
-    /// those that another member began too long ago. The log says first that they
-    /// are given up, so that whoever began one and is still at it cannot store it
-    /// any more. Every change of a pack that shows must be in the log by now.
+    /// stored: those of `tried`, which this node began itself or gave up, those
+    /// that are given up by the log, and those that another member began too long
+    /// ago. The log says first that they are given up, so that whoever began one
+    /// and is still at it cannot store it any more. One is given up once its
+    /// objects were written, or long after that, so nobody writes them now. Every
+    /// change of a pack that shows must be in the log by now.
     pub(super) fn delete_left(&self, tried: &mut Vec<String>) -> Result<(), Ended> {
         let config = &self.archive.config;
         for (name, pack) in self.router.packs.begun() {
             let since = wall_ms().saturating_sub(pack.begun_at_ms);
             let old = Duration::from_millis(since) >= config.abandoned_after;
-            if !old && !tried.contains(&name) {
+            if !old && !pack.given_up && !tried.contains(&name) {
                 continue;
             }
             if !pack.given_up {

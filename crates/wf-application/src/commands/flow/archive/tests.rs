@@ -27,9 +27,9 @@ fn pack(class: &str, stored: Option<Stored>) -> Pack {
 }
 
 #[test]
-fn status_takes_no_option() {
+fn status_takes_one_option() {
     let none = Term::Map(Vec::new());
-    let asked = FlowCommand::Archive(Command::Status);
+    let asked = FlowCommand::Archive(Command::Status { objects: false });
     assert_eq!(typed("FLOW.ARCHIVE.STATUS", &none), Ok(asked.clone()));
     assert_eq!(
         text::parse(b"flow.archive.status", &[]),
@@ -44,6 +44,14 @@ fn status_takes_no_option() {
         Err("ERR native unknown flow option class".to_owned())
     );
     assert!(text::parse(b"FLOW.ARCHIVE.STATUS", &[Term::text("audit")]).is_err());
+    let asked = FlowCommand::Archive(Command::Status { objects: true });
+    let objects = |value| Term::Map(vec![(b"objects".to_vec(), value)]);
+    let named = objects(Term::Bool(true));
+    assert_eq!(typed("FLOW.ARCHIVE.STATUS", &named), Ok(asked.clone()));
+    let words = [Term::text("OBJECTS"), Term::text("true")];
+    let text = text::parse(b"FLOW.ARCHIVE.STATUS", &words);
+    assert_eq!(text, Ok(Parsed::Command(asked)));
+    assert!(typed("FLOW.ARCHIVE.STATUS", &objects(Term::Int(1))).is_err());
     assert!(typed("FLOW.ARCHIVE.OTHER", &none).is_err());
 }
 
@@ -68,7 +76,18 @@ fn an_answer_tells_each_class_and_what_failed() -> Result<(), String> {
         ]
         .into(),
         failed: Some((8_000, "the store answered 503".to_owned())),
+        objects: None,
     };
+    let mut named = told(Status {
+        objects: Some(vec!["p/a.fpi".to_owned()]),
+        ..status.clone()
+    });
+    let objects = Term::List(vec![Term::text("p/a.fpi")]);
+    assert_eq!(named.get(b"objects"), Some(&objects));
+    if let Term::Map(pairs) = &mut named {
+        pairs.retain(|(key, _)| key != b"objects");
+    }
+    assert_eq!(named, told(status.clone()));
     let told = told(status);
     let number = |of: &Term, key: &str| of.get(key.as_bytes()).cloned();
     assert_eq!(number(&told, "configured"), Some(Term::Bool(true)));
@@ -186,7 +205,7 @@ fn totals_count_what_is_stored_and_what_is_begun() {
 /// It tells of every tenant's Flows together, as a count over all does.
 #[test]
 fn status_is_for_who_may_count_every_flow() {
-    let asked = FlowCommand::Archive(Command::Status);
+    let asked = FlowCommand::Archive(Command::Status { objects: true });
     assert_eq!(access("FLOW.ARCHIVE.STATUS"), Access::Read);
     assert_eq!(flow(&asked), [b"*"].to_vec());
     let mut visited = Vec::new();

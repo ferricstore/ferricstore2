@@ -259,9 +259,10 @@ impl Search<'_> {
     }
 }
 
-/// Calls `done` once every pack that the group stored before is shown here: a
+/// Calls `done` once every pack that the group stored before is shown here. A
 /// member that does not lead may be behind, and what it misses in the store was
-/// replaced by one it does not know yet.
+/// replaced by one it does not know yet. One that leads asks the others too: it
+/// may be cut off from them, and they have another leader.
 fn when_shown(router: &Arc<Router>, done: Done<u64>) {
     let member = Arc::clone(router);
     router.when_readable(Box::new(move |readable| match readable {
@@ -270,8 +271,8 @@ fn when_shown(router: &Arc<Router>, done: Done<u64>) {
     }));
 }
 
-/// Has a thread of the archive give `reply` its answer once shard 0 said that
-/// every pack stored before is shown, and what the node's retention is.
+/// Has a thread of the archive give `reply` its answer once every pack stored
+/// before is shown, with what the node's retention is.
 fn ask(
     router: &Arc<Router>,
     reply: Reply<Term>,
@@ -282,6 +283,8 @@ fn ask(
     };
     // The archive is the router's, and what waits for its threads the archive's.
     let node = Arc::downgrade(router);
+    // Before it is asked which packs there are: what was seen missing earlier was
+    // given up earlier, so it is not among them then.
     let came = Instant::now();
     let done = Box::new(move |ready: Result<u64, ServiceError>| {
         let retention_ms = match ready {
@@ -308,7 +311,7 @@ fn ask(
             answer(&router, &search, reply, retention_ms);
         }));
     });
-    router.send(0, Request::Archive(ArchiveOp::Ready { done }));
+    when_shown(router, done);
 }
 
 pub(super) use erase::erase;

@@ -33,9 +33,11 @@ impl Search<'_> {
         }
     }
 
-    /// Whether one of `packs` is not stored under this name any more, by all that
-    /// was committed until now.
-    fn changed(&self, packs: &[Named]) -> Result<bool, ServiceError> {
+    /// Waits until every pack that the group stored before now is shown.
+    ///
+    /// # Errors
+    /// This member cannot know that: it is cut off from the others.
+    pub(super) fn settle(&self) -> Result<(), ServiceError> {
         let (sender, answers) = mpsc::channel();
         let done = Box::new(move |ready| {
             // Nobody waits any more when the node stops.
@@ -45,15 +47,18 @@ impl Search<'_> {
         let (asked, most) = (Instant::now(), self.patience());
         loop {
             match answers.recv_timeout(LOOK) {
-                Ok(ready) => {
-                    let _retention: u64 = ready?;
-                    break;
-                }
+                Ok(ready) => return ready.map(|_retention| ()),
                 Err(RecvTimeoutError::Timeout)
                     if asked.elapsed() < most && !self.archive.readers.stops() => {}
                 Err(_) => return Err(ServiceError::Unavailable),
             }
         }
+    }
+
+    /// Whether one of `packs` is not stored under this name any more, by all that
+    /// was committed until now.
+    fn changed(&self, packs: &[Named]) -> Result<bool, ServiceError> {
+        self.settle()?;
         let stored = |(name, _): &Named| self.packs.is_stored(name);
         Ok(!packs.iter().all(stored))
     }

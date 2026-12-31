@@ -178,8 +178,8 @@ start it without `--hold`.
 the original was writing when the backup was taken and has stored since. A node
 that takes the original's place keeps the original's.
 
-**With finished Flows in S3**, make the bucket fit the moment you restored
-[before you start the node](#erased-flows-versions-and-backups).
+**With finished Flows in S3**, make the bucket fit what the node knows
+[while it is on hold](#erased-flows-versions-and-backups).
 
 A restored directory backs itself up under an id of its own, beside the first
 one. With several in one directory, `--node <id>` says which is meant; `backup
@@ -326,29 +326,42 @@ aws s3api put-bucket-versioning --bucket my-flows \
   --versioning-configuration Status=Enabled
 ```
 
-After a [restore](#backup-and-restore), while no node uses this prefix, make the bucket
-fit the moment that `restore` printed. First take back what was deleted since then:
+After a [restore](#backup-and-restore) make the bucket fit what the node knows. Start
+the node with `--hold true`, so that it writes no pack, with no other node on this
+prefix, and ask it which objects it reads:
 
 ```sh
-bucket=my-flows prefix=production/ at=2026-01-31T09:29:58.417Z
+bucket=my-flows prefix=production/
+export LC_ALL=C
+curl -s -u default: http://127.0.0.1:8080/v1/commands \
+  -d '{"commands": [["FLOW.ARCHIVE.STATUS", "OBJECTS", "true"]]}' |
+  jq -r '.results[0].value.objects[]' | sort > node.txt
+wc -l node.txt
+```
+
+**Go on only if `node.txt` has two lines for each pack** that `FLOW.ARCHIVE.STATUS`
+counts. With an empty one, from a node that was not reached or has the wrong data, all the
+bucket has would look unknown below. Take back those that are deleted:
+
+```sh
 aws s3api list-object-versions --bucket $bucket --prefix $prefix --output text \
-  --query "DeleteMarkers[?IsLatest && LastModified>'$at'].[Key,VersionId]" |
+  --query 'DeleteMarkers[?IsLatest].[Key,VersionId]' | sort | join - node.txt |
 while read -r key version; do
-  [ -z "$version" ] || aws s3api delete-object --bucket $bucket --key "$key" --version-id "$version"
+  aws s3api delete-object --bucket $bucket --key "$key" --version-id "$version"
 done
 ```
 
-Then list what was stored since then:
+And list what the bucket has beyond them:
 
 ```sh
 aws s3api list-objects-v2 --bucket $bucket --prefix $prefix --output text \
-  --query "Contents[?LastModified>'$at'].[Key]"
+  --query 'Contents[].[Key]' | sort | comm -13 node.txt - > unknown.txt
 ```
 
-The restored node does not know these packs, so it neither reads nor erases what is
-in them. What it had itself at that moment it packs again. Flows that began and ended
-after it are only here: move the objects out of the prefix if you may need them,
-else delete them. At the end start the node, and **erase again** what was erased since
+The node neither reads nor erases what is in the packs of `unknown.txt`. What it had
+itself at the restored moment it packs again. Flows that began and ended after that are
+only here: move these objects out of the prefix if you may need them, else delete
+them. Then start the node without `--hold`, and **erase again** what was erased since
 that moment: it is back.
 
 ## A group: how members find each other

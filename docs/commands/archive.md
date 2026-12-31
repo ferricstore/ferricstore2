@@ -190,12 +190,16 @@ Flows of that type back. In a group the leader answers.
 Tells what is in the archive, what waits for it, and what went wrong last.
 
 ```text
-FLOW.ARCHIVE.STATUS
+FLOW.ARCHIVE.STATUS [OBJECTS <true|false>]
 ```
 
+| Option | Typed name | What it does | Default |
+|---|---|---|---|
+| `OBJECTS` | `objects` | Name the objects in the bucket that the node reads, two for each pack. For an operator who [compares them with the bucket](../../deploy/README.md#erased-flows-versions-and-backups) after a restore. | `false` |
+
 **Answer:** `configured`, whether this node has an archive; `last_error` and
-`last_error_at_ms`, why the last try failed, `null` once one goes well; and
-`classes`, a map for each:
+`last_error_at_ms`, why the last try failed, `null` once one goes well; `objects`, a list of
+names, when you ask for it; and `classes`, a map for each:
 
 | Field | What it says |
 |---|---|

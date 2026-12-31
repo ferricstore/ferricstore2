@@ -101,7 +101,7 @@ pub fn visit_flow(command: &FlowCommand, emit: Emit<'_>) -> Result<(), Refusal> 
         | FlowCommand::RunSteps(_)
         | FlowCommand::RetentionCleanup(_)
         | FlowCommand::QueryIndexes(_)
-        | FlowCommand::Archive(archive::Command::Status) => emit(GLOBAL),
+        | FlowCommand::Archive(archive::Command::Status { .. }) => emit(GLOBAL),
         FlowCommand::Archive(archive::Command::Get(get)) => {
             emit(partition_or(get.partition_key.as_deref(), GLOBAL))
         }

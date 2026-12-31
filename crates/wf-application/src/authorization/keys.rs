@@ -231,7 +231,7 @@ pub fn flow(command: &FlowCommand) -> Vec<&[u8]> {
         | FlowCommand::RunSteps(_)
         | FlowCommand::RetentionCleanup(_)
         | FlowCommand::QueryIndexes(_)
-        | FlowCommand::Archive(archive::Command::Status) => vec![GLOBAL],
+        | FlowCommand::Archive(archive::Command::Status { .. }) => vec![GLOBAL],
         FlowCommand::Archive(archive::Command::Get(get)) => {
             vec![partition_or(get.partition_key.as_deref(), GLOBAL)]
         }

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use wf_application::commands::flow::Term;
-use wf_application::commands::flow::archive::pack::Totals;
+use wf_application::commands::flow::archive::pack::{Pack, Totals};
 use wf_application::commands::flow::archive::{Class, Status, Waiting, told};
 use wf_application::commands::queue::Reply;
 
@@ -15,7 +15,7 @@ use crate::supervision::packs::Packs;
 use crate::supervision::shard::state::archive::Waiting as OnShard;
 use crate::supervision::shard::{ArchiveOp, Request};
 
-use super::Archive;
+use super::{Archive, names, no_archive};
 
 /// How a node's archive stands (ADR-051). What waits and what cannot be read
 /// only the leader knows.
@@ -114,23 +114,56 @@ fn of(packs: &Packs, archive: Option<&Archive>, waiting: BTreeMap<String, Waitin
         configured: archive.is_some(),
         classes,
         failed,
+        objects: None,
     }
 }
 
-/// Answers `FLOW.ARCHIVE.STATUS` once every shard told what waits there.
-pub(super) fn status(router: &Router, reply: Reply<Term>) {
+/// The names of the objects that `archive` reads, in their order.
+fn objects(packs: &Packs, archive: &Archive) -> Vec<String> {
+    let packs = packs.stored(|_, _| true);
+    let named =
+        |(name, pack): &(String, Arc<Pack>)| names::of(&archive.config.prefix, &pack.class, name);
+    let mut objects: Vec<String> = packs.iter().flat_map(named).collect();
+    objects.sort_unstable();
+    objects
+}
+
+/// Answers `FLOW.ARCHIVE.STATUS` on the member that leads, with the names of the
+/// `objects` it reads.
+pub(super) fn status(router: &Arc<Router>, objects: bool, reply: Reply<Term>) {
+    if objects && router.archive.get().is_none() {
+        return reply(Err(no_archive()));
+    }
+    let node = Arc::clone(router);
+    router.when_readable(Box::new(move |readable| {
+        // One that did not lead any more would be current and not know what waits.
+        match readable.and_then(|()| node.serving()) {
+            Ok(()) => gather(&node, objects, reply),
+            Err(error) => reply(Err(error)),
+        }
+    }));
+}
+
+/// Answers once every shard told what waits there.
+fn gather(router: &Router, named: bool, reply: Reply<Term>) {
     let shards = router.shards.len();
     let packs = Arc::clone(&router.packs);
     let archive = router.archive.get().cloned();
-    let gather = Arc::new(ItemGather::new(
+    let all = Arc::new(ItemGather::new(
         shards,
         shards,
         Box::new(move |waiting| {
-            reply(waiting.map(|waiting| told(of(&packs, archive.as_deref(), sum(&waiting)))));
+            reply(waiting.map(|waiting| {
+                let archive = archive.as_deref();
+                let mut status = of(&packs, archive, sum(&waiting));
+                let archive = archive.filter(|_| named);
+                status.objects = archive.map(|archive| objects(&packs, archive));
+                told(status)
+            }));
         }),
     ));
     for index in 0..shards {
-        let part = Arc::clone(&gather);
+        let part = Arc::clone(&all);
         let done = Box::new(move |waiting: Result<_, _>| {
             part.part(waiting.map(|waiting| vec![(index, waiting)]));
         });

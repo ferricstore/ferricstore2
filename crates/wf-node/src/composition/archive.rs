@@ -32,10 +32,17 @@ use cache::Cache;
 use readers::Readers;
 use turns::Turns;
 
-/// Answers a `FLOW.ARCHIVE` command.
+/// Answers a `FLOW.ARCHIVE` command. Each asks the group first whether what this
+/// member knows is current, also one that leads (ADR-018): cut off from the others
+/// it may still think so while they have another leader and other packs.
 pub(super) fn run(router: &Arc<Router>, command: Command, reply: Reply<Term>) {
+    if !command.reads_only()
+        && let Err(error) = router.serving()
+    {
+        return reply(Err(error));
+    }
     match command {
-        Command::Status => status::status(router, reply),
+        Command::Status { objects } => status::status(router, objects, reply),
         Command::Get(get) => reads::get(router, *get, reply),
         Command::List(list) => reads::list(router, *list, reply),
         Command::Restore(restore) => reads::restore(router, *restore, reply),

@@ -8,7 +8,8 @@
 //! use wf_application::commands::flow::{FlowCommand, Term, archive, parse};
 //!
 //! let asked = parse("FLOW.ARCHIVE.STATUS", &Term::Map(Vec::new()));
-//! assert_eq!(asked, Ok(FlowCommand::Archive(archive::Command::Status)));
+//! let status = archive::Command::Status { objects: false };
+//! assert_eq!(asked, Ok(FlowCommand::Archive(status)));
 //! ```
 
 pub mod erase;
@@ -30,7 +31,10 @@ use pack::Totals;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     /// `FLOW.ARCHIVE.STATUS`.
-    Status,
+    Status {
+        /// Whether to name the objects of every pack that can be read.
+        objects: bool,
+    },
     /// `FLOW.ARCHIVE.GET`.
     Get(Box<read::Get>),
     /// `FLOW.ARCHIVE.LIST`.
@@ -54,7 +58,7 @@ impl Command {
         match self {
             Self::Restore(restore) => Some((&restore.id, restore.partition_key.as_deref())),
             Self::Erase(erase) => Some((&erase.id, erase.partition_key.as_deref())),
-            Self::Status | Self::Get(_) | Self::List(_) => None,
+            Self::Status { .. } | Self::Get(_) | Self::List(_) => None,
         }
     }
 }
@@ -90,6 +94,8 @@ pub struct Status {
     pub classes: BTreeMap<String, Class>,
     /// What went wrong in the last try, and when; `None` since one went well.
     pub failed: Option<(u64, String)>,
+    /// The objects of every stored pack, by name; `None` when not asked for.
+    pub objects: Option<Vec<String>>,
 }
 
 /// Whether `name` is one of these commands.
@@ -116,8 +122,9 @@ pub fn parse(name: &str, args: &Term) -> Result<Command, FlowError> {
         "FLOW.ARCHIVE.RESTORE" => restore::restore(args).map(Box::new).map(Command::Restore),
         "FLOW.ARCHIVE.ERASE" => erase::erase(args).map(Box::new).map(Command::Erase),
         _ => {
-            Opts::new(name, args, &[])?;
-            Ok(Command::Status)
+            let opts = Opts::new(name, args, &["objects"])?;
+            let objects = opts.boolean("objects", false)?;
+            Ok(Command::Status { objects })
         }
     }
 }
@@ -155,10 +162,15 @@ pub fn told(status: Status) -> Term {
     });
     let classes = Term::List(classes.collect());
     let (at, why) = status.failed.unzip();
-    map(vec![
+    let mut told = vec![
         ("classes", classes),
         ("configured", Term::Bool(status.configured)),
         ("last_error", why.map_or(Term::Nil, |why| Term::text(&why))),
         ("last_error_at_ms", time(at)),
-    ])
+    ];
+    if let Some(objects) = status.objects {
+        let objects = objects.iter().map(|name| Term::text(name));
+        told.push(("objects", Term::List(objects.collect())));
+    }
+    map(told)
 }

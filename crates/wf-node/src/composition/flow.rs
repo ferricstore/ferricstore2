@@ -179,6 +179,11 @@ impl QueueNode {
         wakes: &mut WakeMask,
         mut buckets: Option<&mut reads::ShardBuckets>,
     ) {
+        // It asks by itself whether this member may answer.
+        if let FlowCommand::Archive(command) = command {
+            flush_buckets(&mut buckets, router, wakes);
+            return archive::run(router, command, reply);
+        }
         if command.reads_only() {
             if router.reader.get().is_none() {
                 return match router.serving() {
@@ -214,10 +219,6 @@ impl QueueNode {
                 return policy::set(router, set, reply);
             }
             FlowCommand::Workers(command) => return reply(router.workers.run(&command)),
-            FlowCommand::Archive(command) => {
-                flush_buckets(&mut buckets, router, wakes);
-                return archive::run(router, command, reply);
-            }
             FlowCommand::Fork(command) => {
                 flush_buckets(&mut buckets, router, wakes);
                 return fork::run(router, *command, reply);

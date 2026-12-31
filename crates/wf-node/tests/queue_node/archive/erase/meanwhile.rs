@@ -271,3 +271,41 @@ fn a_member_on_its_own_does_not_say_that_there_is_none() -> TestResult {
     assert!(read.is_err(), "{read:?}");
     Ok(())
 }
+
+/// Without the others a leader does not know what they did since: they may have
+/// another, which packed the Flow. So it does not say that nothing is left, also
+/// when it lost them while it looked, nor what waits or what is nowhere.
+#[test]
+fn a_leader_without_its_group_does_not_say_that_all_is_erased() -> TestResult {
+    let mut group = Group::new("archive-erase-cut-off")?;
+    let (led, leader, _) = group.leader("probe-2")?;
+    finish(leader, "t", "a", 1)?;
+    until_packed(leader, "audit", 1)?;
+    let node = group.nodes.remove(&led).ok_or("no leader")?;
+    let own = Arc::clone(group.clients.get(&led).ok_or("no client")?);
+    let nothing = || erase(&node, "none", &[]);
+    let asked = held(&own, Box::new(|| Ok(nothing()??)), || {
+        group.nodes.clear();
+        Ok(())
+    });
+    assert!(asked.is_err(), "{asked:?}");
+    let of = [("id", text("none")), ("partition_key", text("p"))];
+    let asked: [(&str, &[_]); 3] = [
+        ("FLOW.ARCHIVE.ERASE", &of),
+        ("FLOW.ARCHIVE.RESTORE", &of),
+        ("FLOW.ARCHIVE.STATUS", &[]),
+    ];
+    // At once: each waits for the others for a while.
+    std::thread::scope(|scope| {
+        let node = &node;
+        let asked = asked.map(|(name, options)| {
+            let answer = move || run(node, name, options).map_err(|error| error.to_string());
+            (name, scope.spawn(answer))
+        });
+        for (name, answer) in asked {
+            let answer = answer.join().map_err(|_| "it panicked")??;
+            assert_eq!(answer, Err(ServiceError::Reroute), "{name}");
+        }
+        Ok(())
+    })
+}

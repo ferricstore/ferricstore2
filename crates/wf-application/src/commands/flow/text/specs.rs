@@ -329,6 +329,8 @@ pub(super) const SPAWN_CHILDREN: Spec = &[
     ("HISTORY_MAX_EVENTS", "history_max_events", Positive),
 ];
 
+pub(super) const ARCHIVE_STATUS: Spec = &[("OBJECTS", "objects", Boolean)];
+
 pub(super) const ARCHIVE_GET: Spec = &[
     ("PARTITION", "partition_key", Partition),
     ("FROM", "from_ms", NonNegative),

@@ -2,6 +2,7 @@
 //! written again without it, then what it was is deleted. The answer says that it
 //! is done, or what is left.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -84,6 +85,8 @@ struct Work<'a> {
     erase: &'a Erase,
     /// The packs it began or gave up.
     tried: &'a mut Vec<String>,
+    /// Those it looked into, and those it stored in place of one.
+    seen: BTreeSet<String>,
     erased: Erased,
     left: Left,
 }
@@ -119,18 +122,24 @@ impl Work<'_> {
         }
     }
 
-    /// Looks into every pack there is, and has the node's own Flow not archived.
-    fn run(mut self) -> Result<Term, ServiceError> {
-        self.ready()?;
-        // What is left of a pack is in the bucket as much as one that is stored.
-        let left = self.job.delete_left(self.tried);
-        left.map_err(|ended| self.stopped(ended))?;
-        self.begun();
-        let finished = self.erase.finished;
+    /// The packs that may have it and were not looked into yet.
+    fn unseen(&mut self) -> Vec<Named> {
+        let (finished, seen) = (self.erase.finished, &self.seen);
         let packs = self
             .search
             .packs
-            .stored(|_, pack| finished.meets(pack.finished_ms));
+            .stored(|name, pack| finished.meets(pack.finished_ms) && !seen.contains(name));
+        self.seen.extend(packs.iter().map(|(name, _)| name.clone()));
+        packs
+    }
+
+    /// Looks into every pack there is, and has the node's own Flow not archived.
+    fn run(mut self) -> Result<Term, ServiceError> {
+        self.leads()?;
+        // What is left of a pack is in the bucket as much as one that is stored.
+        let left = self.job.delete_left(self.tried);
+        left.map_err(|ended| self.stopped(ended))?;
+        let packs = self.unseen();
         for some in packs.chunks(AT_ONCE) {
             match self.among(some) {
                 Ok(()) => {}
@@ -147,19 +156,27 @@ impl Work<'_> {
         // After its packs: one that was brought back from them is there by now.
         let index = self.job.router.route(&self.partition);
         let key = (self.partition.clone(), self.erase.id.clone());
-        let erased = Box::new((key, finished));
+        let erased = Box::new((key, self.erase.finished));
         let node = (self.job).archive(index, |done| ArchiveOp::Erase { erased, done });
         self.erased.node = node.map_err(|ended| self.stopped(ended))?;
+        // Another member may have led since, for good or for a while, and packed it.
+        self.leads()?;
+        self.begun();
+        if let Some((name, _)) = self.unseen().first() {
+            let why = format!("the pack {name} was stored meanwhile; ask again");
+            self.left.add(why);
+        }
         self.left.none()?;
         Ok(self.erased.told())
     }
 
-    /// Waits until every change of a pack before this is in the log: what one says
-    /// that is not may be taken back, and what it gave up must be there then.
-    fn ready(&self) -> Result<(), ServiceError> {
-        let ready = self.job.archive(0, |done| ArchiveOp::Ready { done });
-        let _retention: u64 = ready.map_err(|ended| self.stopped(ended))?;
-        Ok(())
+    /// Waits until every change of a pack before this is in the log and shown, and
+    /// goes on only if this member led then: the others say so, for one that is cut
+    /// off from them does not know what they did. What a change said that is not in
+    /// the log may be taken back, and what it gave up must be there then.
+    fn leads(&self) -> Result<(), ServiceError> {
+        self.search.settle()?;
+        self.job.going().map_err(|ended| self.stopped(ended))
     }
 
     fn in_time(&self) -> Result<(), Ends> {
@@ -311,6 +328,7 @@ impl Work<'_> {
                 let name =
                     name.ok_or_else(|| Ended::Failed(format!("{old} has no name before it")))?;
                 let stored = self.job.put((&name, &pack.class), packed, self.tried)?;
+                self.seen.insert(name.clone());
                 Some((name, stored))
             }
         };
@@ -338,6 +356,7 @@ impl Search<'_> {
             partition: Partition::for_new_flow(&erase.id, erase.partition_key.as_deref()),
             erase,
             tried: &mut turn.tried,
+            seen: BTreeSet::new(),
             erased: Erased::default(),
             left: Left::default(),
         };

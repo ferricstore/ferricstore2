@@ -48,6 +48,8 @@ impl ShardState {
             return Ok((Some(OnNode::Finished), None));
         }
         self.require_level(ARCHIVE, "FLOW.ARCHIVE.ERASE")?;
+        // A few bytes, for which there is room below the limit of a record (ADR-055):
+        // its size refuses no Flow here, or a large one could not be erased.
         meta.from_pack = Some(Box::new(from));
         let flow = (record, entry.priority, Some(Box::new(meta)));
         let was = self.put(key.clone(), flow, None);

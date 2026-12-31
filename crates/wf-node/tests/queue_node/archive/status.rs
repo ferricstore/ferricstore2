@@ -11,8 +11,10 @@ use wf_node::composition::{ArchiveStanding, QueueNode};
 
 use super::super::call;
 use super::super::replica::{MEMBERS, open_with, peers, serving};
+use super::read::list::three;
 use super::{
-    Store, TestResult, archive, archiving, directory, field, finish, map, open, policy, run, text,
+    Store, TestResult, archive, archiving, directory, field, finish, map, open, policy, run, says,
+    text,
 };
 
 /// What `node` says of its archive.
@@ -55,6 +57,45 @@ pub(super) fn until(
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Whoever restored a node from a backup compares them with the bucket, so they
+/// are those of the packs that it reads and of no other.
+#[test]
+fn a_node_tells_which_objects_it_reads() -> TestResult {
+    let objects = |node: &QueueNode| -> TestResult<Vec<String>> {
+        let told = run(
+            node,
+            "FLOW.ARCHIVE.STATUS",
+            &[("objects", Term::Bool(true))],
+        )??;
+        let Term::List(objects) = field(&told, "objects") else {
+            return Err(format!("no objects: {told:?}").into());
+        };
+        let name = |object| match object {
+            Term::Bin(name) => Ok(String::from_utf8(name)?),
+            other => Err(format!("{other:?}").into()),
+        };
+        objects.into_iter().map(name).collect()
+    };
+    let store = Arc::new(Store::default());
+    let (_, node) = three("archive-status-objects", &store)?;
+    assert_eq!(objects(&node)?, store.names());
+    assert_eq!(field(&status(&node)?, "objects"), Term::Nil);
+    // One that was given up is not read any more, also while it is there.
+    let before = store.names();
+    store.keep(true);
+    let options = [("id", text("c")), ("partition_key", text("p"))];
+    assert!(run(&node, "FLOW.ARCHIVE.ERASE", &options)?.is_err());
+    let now = objects(&node)?;
+    assert_eq!((store.names().len(), now.len()), (8, 6));
+    assert_eq!(now.iter().filter(|name| !before.contains(name)).count(), 2);
+
+    let node = open(&directory("archive-status-none")?, 2)?;
+    let asked = [("objects", Term::Bool(true))];
+    let said = says(run(&node, "FLOW.ARCHIVE.STATUS", &asked)?);
+    assert!(said.contains("this node has no archive"), "{said}");
+    Ok(())
 }
 
 #[test]

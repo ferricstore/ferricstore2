@@ -105,7 +105,7 @@ about 700 MB/s of one core. So: **64 KiB blocks, level 3, in the order they come
     first and in each the Flow that finished last first. It works when the packs themselves are in a class that must be thawed, and says which indexes it could not read. One answer looks into 64 packs or for 5 seconds.
     The cursor is a pack's name and how many of its Flows were told, so packs that come meanwhile change nothing. A Flow that is in two packs (decision 7) is told twice: to leave one out
     the node would have to remember what it told.
-14. **`FLOW.ARCHIVE.STATUS`**: packs, Flows and bytes by class, what waits, the last error.
+14. **`FLOW.ARCHIVE.STATUS [OBJECTS true]`**: packs, Flows and bytes by class, what waits, the last error. `OBJECTS` names the objects of every stored pack, for who compares them with the bucket.
 15. **`FLOW.ARCHIVE.RESTORE id [PARTITION p] [FROM ms] [TO ms] [RETENTION_TTL_MS ms]`** makes it a finished Flow of the node again, as it was, for that long from now, or for as long as it
     stayed the first time. It can be queried, rewound and read by `FLOW.GET` then. The answer is that of `FLOW.GET`, and where the Flow is in the archive.
     - **Nothing fires**: no parent is told, nothing waits for it, no event is added and nothing is counted.
@@ -137,9 +137,12 @@ about 700 MB/s of one core. So: **64 KiB blocks, level 3, in the order they come
     - **What it does not reach**: a copy of its values in other Flows that refer to them, backups and versions that the bucket keeps, and files of the node that still have the image until they are compacted.
       The others in the pack are new objects for the bucket, so the age of a rule starts again for them.
     - **A backup from before an erase** lists the pack that the erase deleted, and not the one that took its place. A node restored from it finds the rest of that pack only if the bucket kept the old
-      version. So the guide asks who has backups and erases for a bucket with versioning whose old versions stay as long as the backups, and says how to make the bucket fit the restored moment.
+      version. So the guide asks who has backups and erases for a bucket with versioning whose old versions stay as long as the backups. After a restore the operator compares the objects that the node
+      on hold names with those of the bucket. Times would not do: the store has whole seconds and its own clock, and what is taken for deleted later than it was brings an erased Flow back unseen.
+    - **It says nothing that the group did not confirm.** A leader that is cut off from the others may not know that they have another leader and packs of theirs. So every command of the archive asks
+      first whether this member still leads, or what it has to apply, and an erase asks again when it is done. One that was no leader for a while meanwhile, and finds a pack it did not look into, says so.
 17. **`FLOW.GET` never looks in the archive**, so it never waits for S3.
-18. Any member that has the store's settings answers GET and LIST. STATUS is the leader's, for only it knows what waits. The reads run on
+18. Any member that has the store's settings answers GET and LIST. The others are the leader's: only it knows what waits, and writes. The reads run on
     four threads of their own; 64 may wait, for 10 seconds, and the next is told to come back. One search ends after about 20 seconds. **Before it looks, shard 0 says that every change of a pack
     before it is shown**, on a follower once it applied what the leader had committed, so a Flow is never told as neither here nor there to who asks one after the other.
 19. **Rights**: as `FLOW.GET` on the Flow's partition, and for a login of some types the type found there. `RESTORE` as a create. `ERASE` as `FLUSHALL`, which `+@admin` and `+@dangerous` have and nobody gives to a worker.
@@ -224,9 +227,10 @@ Clients are told of it (`flow_archive` in the handshake) since step 3. Older nod
 
 ## Checked
 
-**Step 6**, 31 Dec 2026, against MinIO with versioning. Three Flows in one pack, a backup, an erase of one, and a restore from before it: the two others were not found. With the guide's commands, run by the
-AWS CLI before the node started, all three were read, the erase worked again, and the bucket had the one pack that the node knows. MinIO took the two rules that delete; it has no Glacier, so the
-one that moves was checked against the AWS documentation only.
+**Step 6**, 31 Dec 2026, against MinIO with versioning. Three Flows in one pack, one erased, a moment of the backup, a second one erased and a fourth Flow packed; then a restore of that moment. The node found
+none of the three. With the guide's commands, taken from the guide and run by the AWS CLI, the second and the third were read, the first stayed gone, the pack of the fourth was named as unknown, the second
+was erased again, and the bucket had the one pack that the node knows. A first form of the guide compared times: the review showed that a store which tells whole seconds hides what was deleted in the
+second of the restored moment. MinIO took the two rules that delete; it has no Glacier, so the one that moves was checked against the AWS documentation only.
 
 **Step 5**, 31 Dec 2026, macOS (Apple M4 Max). Tests first: a pack without some of its Flows, its names, the registry, the command and its rights, and the shard failed before their code; of the 20 tests of
 a node, 19 (every other Flow reads as before; a run of a time; a pack written again and again keeps its place; a cursor; one that came back, waits or runs; a store that fails at each point; a pack that is
@@ -240,6 +244,15 @@ Found by those tests, each a fault of the code:
 - A member that did not lead said that a Flow is nowhere while its pack was written again: it looked once more without asking the leader first.
 
 Found by reading it again: when the time was over just as it saw that a pack's index is deleted, the pack was left out, and the answer was that all is done. The test for it failed first.
+
+Found by the review, by the thread that reviews this work:
+
+- A leader cut off from the others answered that nothing is left, from what it knew alone. `STATUS` and `RESTORE` did the same with what waits and what is nowhere. The test for all three failed first.
+  From that came the second question at the end, and that a pack which was not looked into is told. For a node that loses the lead and has it back within one erase there is no test.
+- What was seen missing between the group's word on which packs there are and the start of a search counted as old, so a read could tell a Flow of a pack that was just written again as gone. No test can
+  stop a node at that point: the time is now taken before the group is asked.
+- A pack that the log says is given up was left for 30 minutes by the next leader, and an erase had to wait for it. The test failed first.
+- An erase that gave up waiting took the archiver's turn away. The test failed first.
 
 By hand, a release build with 16 shards beside a real MinIO in a container, 200,000 Flows of 3 KB in 11 packs, on a machine that was very busy with other work:
 

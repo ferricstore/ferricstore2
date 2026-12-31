@@ -1,11 +1,10 @@
 //! What an erase could not do is an error, whatever it did.
 
 use wf_application::commands::flow;
-use wf_node::composition::ArchiveConfig;
 
 use super::super::super::call;
 use super::super::super::issued::acl;
-use super::super::{archive, open};
+use super::super::open;
 use super::*;
 use wf_application::authorization::AccessService;
 
@@ -106,16 +105,11 @@ fn it_is_not_done_before_the_old_pack_is_deleted() -> TestResult {
     assert_eq!(ids(&list(&node, &[])?)?, ["f", "e", "d", "b", "a"]);
     assert!(says(erase(&node, "c", &[])?).contains("the store cannot be reached"));
     assert_eq!(store.names().len(), 8);
-    // Another node goes on with it: that it is given up is in the log.
+    // Another node goes on with it, and at once: that it is given up is in the log,
+    // so nobody writes it any more.
     drop(node);
     store.keep(false);
-    store.open_again();
-    let mut node = open(&path, 2)?;
-    node.archive_to(ArchiveConfig {
-        max_wait: Duration::from_millis(1),
-        abandoned_after: Duration::from_millis(1),
-        ..archive(&store)
-    })?;
+    let node = at_once(&path, &store)?;
     until(&node, |told| Ok(count(told, "audit", "begun")? == 0))?;
     assert_eq!(store.names().len(), 6);
     assert_eq!(erase(&node, "c", &[])??, erased(0, 0, Term::Nil));
