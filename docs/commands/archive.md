@@ -25,7 +25,8 @@ How it goes:
   confirmed the pack. While the store cannot be reached, Flows wait on the node.
 - **The policy is read when the retention ends.** Naming a class today keeps the
   Flows that are there already.
-- **A [fork's copies](forks.md) are not kept**, whatever the type's policy says.
+- **A [fork's copies](forks.md) are not kept**: they take the type's policy without
+  the class.
 
 ## FLOW.ARCHIVE.STATUS
 
@@ -47,8 +48,12 @@ FLOW.ARCHIVE.STATUS
 | `finished_from_ms`, `finished_to_ms` | when the first and the last of these Flows ended |
 | `begun` | packs being written, or left unfinished; the node deletes those |
 | `waiting`, `waiting_bytes` | the Flows that wait, and what they take on disk |
-| `waiting_since_ms` | when the retention of the first of them ended |
+| `waiting_since_ms` | when the retention of the first of them ended, whether it can be read or not |
 | `unreadable` | those of them that cannot be read, because their file is damaged or that of a value they refer to: they stay on the node |
+
+It needs the right to `FLOW.INFO` on every key, since it tells of all types. A
+[temporary login](server.md#temporary-logins) with a `TYPE` may not ask. In a group
+the leader answers.
 
 ```fs
 > ["FLOW.POLICY.SET", "invoice", "ARCHIVE", "audit"]

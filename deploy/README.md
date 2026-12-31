@@ -172,6 +172,12 @@ outside is not restored**: what was done after that moment is done again. So
 nothing out and removes nothing. Look at it, cancel what must not run again, and
 start it without `--hold`.
 
+**A copy beside the original** needs a prefix of its own for
+[finished Flows in S3](#finished-flows-in-s3): start it with another
+`FERRICSTORE_ARCHIVE_URL`, or without an archive. With the same one it deletes packs that
+the original was writing when the backup was taken and has stored since. A node
+that takes the original's place keeps the original's.
+
 A restored directory backs itself up under an id of its own, beside the first
 one. With several in one directory, `--node <id>` says which is meant; `backup
 list` names them.
@@ -402,7 +408,9 @@ ferricstore_memory_limit_bytes` and `ferricstore_disk_free_bytes` say how near
 it is before that.
 
 The page says what each number is in its `HELP` line, and
-[ADR-051](../docs/adr/051-metrics-in-prometheus-text.md) lists them. Sixty
+[ADR-051](../docs/adr/051-metrics-in-prometheus-text.md) lists them, those of the
+archive aside: `ferricstore_archive_failing` is 1 too when a type's policy names a
+class and the node that leads has no archive. Sixty
 seconds of `ferricstore_oldest_due_age_seconds` is a guess: set what your
 queues allow. It is the age of the Flow that waits longest whatever its type,
 so a type no worker claims shows there. A page looks at every file of the data
