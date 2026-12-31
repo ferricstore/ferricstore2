@@ -204,7 +204,7 @@ names, when you ask for it; and `classes`, a map for each:
 | Field | What it says |
 |---|---|
 | `class` | its name |
-| `packs`, `flows` | how many packs it has, and how many Flows are in them |
+| `packs`, `flows` | how many packs it has, and how many Flows are in them; one that is in two [counts twice](#flowarchivelist) |
 | `bytes`, `raw_bytes` | what they take in the bucket, and what they took before they were compressed |
 | `finished_from_ms`, `finished_to_ms` | when the first and the last of these Flows ended |
 | `begun` | packs being written, or left unfinished; the node deletes those |

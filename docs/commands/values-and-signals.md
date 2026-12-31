@@ -134,6 +134,12 @@ there, or `{"ref", "value_size", "value_omitted"}` for one that is too large.
 A program that has to read a large value asks once, reads `value_size`, and asks
 again with a `max_bytes` of that size.
 
+A reference to a value of a Flow says the Flow's id and which value it is: the name
+of a named one, or the payload, result or error and the Flow's version then. A value
+that others refer to is kept when its Flow is removed. But if that id is used again,
+and the new Flow has a value the reference fits, it gives the new one from then on.
+Give each Flow an id of its own if others hold its references.
+
 A [user limited to some partitions](server.md#acl) reads the values that are in them:
 those of its Flows, and those put with a `PARTITION` of its own. For any other
 reference the whole read is refused with `NOPERM`. With `PAYLOAD_REF` or `value_refs`

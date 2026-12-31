@@ -550,7 +550,8 @@ at once. It can go back to an older release until it stores the first of them:
   together. It writes a history with its next snapshot, or when such a Flow ends;
 - for 0.2.16 and before, until the first temporary login, or the first user with a
   rule for `ACL|ISSUE`, be it `+` or `-`;
-- for 0.2.17 and before, until the first policy that names a class of the archive.
+- for 0.2.17 and before, until the first policy that names a class of the archive, or the
+  first `FLOW.ARCHIVE.ERASE` of a finished Flow that is still on the node.
 
 From then on the older release refuses the data when it starts. So keep a copy of
 the data directory, taken while the node is stopped, if you may want to go back.
