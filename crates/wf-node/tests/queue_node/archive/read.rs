@@ -2,7 +2,7 @@
 //! node told it, on any member.
 
 mod failing;
-mod list;
+pub(super) mod list;
 
 use std::collections::BTreeMap;
 use std::path::Path;

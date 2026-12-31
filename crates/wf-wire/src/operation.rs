@@ -148,6 +148,7 @@ pub const fn flow_name(code: u16) -> Option<&'static str> {
         0x0267 => "FLOW.ARCHIVE.GET",
         0x0268 => "FLOW.ARCHIVE.LIST",
         0x0269 => "FLOW.ARCHIVE.RESTORE",
+        0x026A => "FLOW.ARCHIVE.ERASE",
         _ => return None,
     })
 }
@@ -231,6 +232,7 @@ pub fn flow_code(name: &str) -> u16 {
         "FLOW.ARCHIVE.GET" => 0x0267,
         "FLOW.ARCHIVE.LIST" => 0x0268,
         "FLOW.ARCHIVE.RESTORE" => 0x0269,
+        "FLOW.ARCHIVE.ERASE" => 0x026A,
         _ => 0,
     }
 }

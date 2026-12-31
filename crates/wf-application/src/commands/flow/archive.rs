@@ -1,7 +1,8 @@
 //! The commands of the archive (ADR-068). `FLOW.ARCHIVE.STATUS` tells what it
 //! has of finished Flows, what waits for it, and what went wrong last; the others
-//! read those Flows ([`read`]) and bring one back ([`restore`]). Which packs there are is in the registry, a
-//! record of each ([`pack`]).
+//! read those Flows ([`read`]), bring one back ([`restore`]) and erase one
+//! ([`erase`]). Which packs there are is in the registry, a record of each
+//! ([`pack`]).
 //!
 //! ```
 //! use wf_application::commands::flow::{FlowCommand, Term, archive, parse};
@@ -10,6 +11,7 @@
 //! assert_eq!(asked, Ok(FlowCommand::Archive(archive::Command::Status)));
 //! ```
 
+pub mod erase;
 pub mod pack;
 pub mod read;
 pub mod restore;
@@ -35,6 +37,8 @@ pub enum Command {
     List(Box<read::List>),
     /// `FLOW.ARCHIVE.RESTORE`.
     Restore(Box<restore::Restore>),
+    /// `FLOW.ARCHIVE.ERASE`.
+    Erase(Box<erase::Erase>),
 }
 
 impl Command {
@@ -42,6 +46,16 @@ impl Command {
     #[must_use]
     pub const fn reads_only(&self) -> bool {
         matches!(self, Self::Get(_) | Self::List(_))
+    }
+
+    /// The one Flow it changes, its id and the partition that was sent.
+    #[must_use]
+    pub fn changes(&self) -> Option<(&[u8], Option<&[u8]>)> {
+        match self {
+            Self::Restore(restore) => Some((&restore.id, restore.partition_key.as_deref())),
+            Self::Erase(erase) => Some((&erase.id, erase.partition_key.as_deref())),
+            Self::Status | Self::Get(_) | Self::List(_) => None,
+        }
     }
 }
 
@@ -83,7 +97,11 @@ pub struct Status {
 pub fn is_archive(name: &str) -> bool {
     matches!(
         name,
-        "FLOW.ARCHIVE.STATUS" | "FLOW.ARCHIVE.GET" | "FLOW.ARCHIVE.LIST" | "FLOW.ARCHIVE.RESTORE"
+        "FLOW.ARCHIVE.STATUS"
+            | "FLOW.ARCHIVE.GET"
+            | "FLOW.ARCHIVE.LIST"
+            | "FLOW.ARCHIVE.RESTORE"
+            | "FLOW.ARCHIVE.ERASE"
     )
 }
 
@@ -96,6 +114,7 @@ pub fn parse(name: &str, args: &Term) -> Result<Command, FlowError> {
         "FLOW.ARCHIVE.GET" => read::get(args).map(Box::new).map(Command::Get),
         "FLOW.ARCHIVE.LIST" => read::list(args).map(Box::new).map(Command::List),
         "FLOW.ARCHIVE.RESTORE" => restore::restore(args).map(Box::new).map(Command::Restore),
+        "FLOW.ARCHIVE.ERASE" => erase::erase(args).map(Box::new).map(Command::Erase),
         _ => {
             Opts::new(name, args, &[])?;
             Ok(Command::Status)

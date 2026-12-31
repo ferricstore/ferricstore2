@@ -58,7 +58,7 @@ fn a_pack_that_is_gone_is_asked_for_again_after_a_while() {
     let now = Instant::now();
     let known = |cache: &mut Cache, after: Duration| {
         let known = cache.known(|cache| &mut cache.filters, "a", now + after);
-        known.map(|known| matches!(known, Known::Gone))
+        known.map(|known| matches!(known, Known::Gone(_)))
     };
     assert_eq!(known(&mut cache, Duration::ZERO), None);
     cache.gone("a", now);

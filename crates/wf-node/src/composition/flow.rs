@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use wf_application::commands::flow::archive::Command;
 use wf_application::commands::flow::get::GetFlow;
 use wf_application::commands::flow::history::HistoryQuery;
 use wf_application::commands::flow::keys;
@@ -215,10 +214,9 @@ impl QueueNode {
                 return policy::set(router, set, reply);
             }
             FlowCommand::Workers(command) => return reply(router.workers.run(&command)),
-            FlowCommand::Archive(Command::Status) => return archive::status(router, reply),
-            FlowCommand::Archive(Command::Restore(restore)) => {
+            FlowCommand::Archive(command) => {
                 flush_buckets(&mut buckets, router, wakes);
-                return archive::restore(router, *restore, reply);
+                return archive::run(router, command, reply);
             }
             FlowCommand::Fork(command) => {
                 flush_buckets(&mut buckets, router, wakes);

@@ -8,7 +8,7 @@ use super::index::{Entry, Index, Place};
 use super::{BLOCK_BYTES, DATA_MAGIC, Flow, PackError, ZSTD_LEVEL, write_flow};
 
 /// What a pack says of itself beside its objects.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Summary {
     /// How many Flows it has.
     pub flows: u64,
@@ -24,6 +24,32 @@ pub struct Summary {
     pub finished_ms: (u64, u64),
     /// Their types, in the order they came.
     pub types: Vec<Vec<u8>>,
+}
+
+impl Default for Summary {
+    /// That of no Flow.
+    fn default() -> Self {
+        Self {
+            flows: 0,
+            raw_bytes: 0,
+            data_bytes: 0,
+            index_bytes: 0,
+            filter_bytes: 0,
+            finished_ms: (u64::MAX, 0),
+            types: Vec::new(),
+        }
+    }
+}
+
+impl Summary {
+    /// Counts the Flow of `entry`.
+    pub(super) fn count(&mut self, entry: &Entry) {
+        self.flows = self.flows.saturating_add(1);
+        self.raw_bytes = self.raw_bytes.saturating_add(u64::from(entry.length));
+        let (first, last) = self.finished_ms;
+        let finished = entry.finished_at_ms;
+        self.finished_ms = (first.min(finished), last.max(finished));
+    }
 }
 
 /// A pack, ready to be stored.
@@ -71,7 +97,7 @@ impl Default for Packer {
     }
 }
 
-fn long(length: usize) -> u64 {
+pub(super) fn long(length: usize) -> u64 {
     u64::try_from(length).unwrap_or(u64::MAX)
 }
 
@@ -86,10 +112,7 @@ impl Packer {
             entries: Vec::new(),
             types: Names::default(),
             states: Names::default(),
-            summary: Summary {
-                finished_ms: (u64::MAX, 0),
-                ..Summary::default()
-            },
+            summary: Summary::default(),
         }
     }
 
@@ -125,12 +148,7 @@ impl Packer {
             offset: bytes::int(start)?,
             length: bytes::int(length)?,
         };
-        let summary = &mut self.summary;
-        summary.flows = summary.flows.saturating_add(1);
-        summary.raw_bytes = summary.raw_bytes.saturating_add(long(length));
-        let (first, last) = summary.finished_ms;
-        let finished = entry.finished_at_ms;
-        summary.finished_ms = (first.min(finished), last.max(finished));
+        self.summary.count(&entry);
         self.entries.push(entry);
         if self.block.len() >= BLOCK_BYTES {
             self.close()?;
@@ -159,30 +177,39 @@ impl Packer {
         if !self.block.is_empty() {
             self.close()?;
         }
-        let keys = self.entries.iter();
-        let keys = keys.map(|entry| (entry.partition.as_slice(), entry.id.as_slice()));
-        let filter = Filter::of(self.entries.len(), keys);
-        let mut index = Vec::new();
-        let filter_bytes = filter.write(&mut index)?;
-        let types = self.types.1.clone();
-        let mut entries = Index {
+        let index = Index {
             types: self.types.1,
             states: self.states.1,
             blocks: self.blocks,
             entries: self.entries,
         };
-        entries.write(&mut index)?;
-        let summary = Summary {
-            data_bytes: long(self.data.len()),
-            index_bytes: long(index.len()),
-            filter_bytes: u64::from(filter_bytes),
-            types,
-            ..self.summary
-        };
-        Ok(Packed {
-            data: self.data,
-            index,
-            summary,
-        })
+        finished(self.data, index, &self.summary)
     }
+}
+
+/// The two objects of a pack: that of its Flows, which is `data`, and that of
+/// its `index` with the filter; `summary` has counted its Flows.
+pub(super) fn finished(
+    data: Vec<u8>,
+    mut index: Index,
+    summary: &Summary,
+) -> Result<Packed, PackError> {
+    let keys = index.entries.iter();
+    let keys = keys.map(|entry| (entry.partition.as_slice(), entry.id.as_slice()));
+    let filter = Filter::of(index.entries.len(), keys);
+    let mut written = Vec::new();
+    let filter_bytes = filter.write(&mut written)?;
+    index.write(&mut written)?;
+    let summary = Summary {
+        data_bytes: long(data.len()),
+        index_bytes: long(written.len()),
+        filter_bytes: u64::from(filter_bytes),
+        types: index.types,
+        ..*summary
+    };
+    Ok(Packed {
+        data,
+        index: written,
+        summary,
+    })
 }

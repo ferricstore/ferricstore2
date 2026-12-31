@@ -38,6 +38,13 @@ pub(crate) enum PackChange {
     Store { name: String, stored: Stored },
     /// It will not be stored: what there is of it is about to be deleted.
     GiveUp { name: String },
+    /// The pack `old`, which is stored, was written again without some of its
+    /// Flows: the one begun as `by` is stored in its place, or none when it had
+    /// no others. The old one is given up.
+    Replace {
+        old: String,
+        by: Option<(String, Stored)>,
+    },
     /// It was given up, and what there was of it is deleted.
     Forget { name: String },
 }
@@ -81,15 +88,30 @@ impl ShardState {
         }
     }
 
-    /// The pack `name`, if it is not stored.
-    fn unstored(&self, name: &str) -> Option<Pack> {
+    fn known(&self, name: &str) -> Option<Pack> {
         let key = (Kind::Pack, name.as_bytes().to_vec());
-        let pack = Pack::decode(self.governance.get(&key)?)?;
-        pack.stored.is_none().then_some(pack)
+        Pack::decode(self.governance.get(&key)?)
     }
 
-    /// The pack `change` makes of what there is, by its name; `None` for none.
-    fn decide_pack(&self, change: PackChange) -> Result<(String, Option<Pack>), ServiceError> {
+    /// The pack `name`, if it is not stored.
+    fn unstored(&self, name: &str) -> Option<Pack> {
+        self.known(name).filter(|pack| pack.stored.is_none())
+    }
+
+    /// The pack `name` once the store has it as `stored`.
+    fn store_pack(&self, name: &str, stored: Stored) -> Result<Pack, ServiceError> {
+        // One that was given up may have lost an object by now.
+        let begun = self.unstored(name).filter(|pack| !pack.given_up);
+        let begun = begun.ok_or_else(|| none(name, "begun"))?;
+        Ok(Pack {
+            stored: Some(stored),
+            ..begun
+        })
+    }
+
+    /// The packs `change` makes of what there is, by their names; `None` for one
+    /// that is gone.
+    fn decide_pack(&self, change: PackChange) -> Result<Vec<(String, Option<Pack>)>, ServiceError> {
         match change {
             PackChange::Begin { name, class, at } => {
                 self.require_level(ARCHIVE, "a pack of the archive")?;
@@ -99,17 +121,11 @@ impl ShardState {
                         "ERR the archive has a pack {name} already"
                     )));
                 }
-                Ok((name, Some(Pack::begin(&class, at))))
+                Ok(vec![(name, Some(Pack::begin(&class, at)))])
             }
             PackChange::Store { name, stored } => {
-                // One that was given up may have lost an object by now.
-                let begun = self.unstored(&name).filter(|pack| !pack.given_up);
-                let begun = begun.ok_or_else(|| none(&name, "begun"))?;
-                let pack = Pack {
-                    stored: Some(stored),
-                    ..begun
-                };
-                Ok((name, Some(pack)))
+                let pack = self.store_pack(&name, stored)?;
+                Ok(vec![(name, Some(pack))])
             }
             PackChange::GiveUp { name } => {
                 let begun = self.unstored(&name).ok_or_else(|| none(&name, "begun"))?;
@@ -117,12 +133,29 @@ impl ShardState {
                     given_up: true,
                     ..begun
                 };
-                Ok((name, Some(pack)))
+                Ok(vec![(name, Some(pack))])
+            }
+            PackChange::Replace { old, by } => {
+                let before = self.known(&old).filter(|pack| pack.stored.is_some());
+                let before = before.ok_or_else(|| none(&old, "stored"))?;
+                let given_up = Pack {
+                    stored: None,
+                    given_up: true,
+                    ..before
+                };
+                // The new one first: who looks between the two finds one of them.
+                let mut packs = Vec::with_capacity(2);
+                if let Some((name, stored)) = by {
+                    let pack = self.store_pack(&name, stored)?;
+                    packs.push((name, Some(pack)));
+                }
+                packs.push((old, Some(given_up)));
+                Ok(packs)
             }
             PackChange::Forget { name } => {
                 let given_up = self.unstored(&name).filter(|pack| pack.given_up);
                 given_up.ok_or_else(|| none(&name, "given up"))?;
-                Ok((name, None))
+                Ok(vec![(name, None)])
             }
         }
     }
@@ -132,19 +165,23 @@ impl ShardState {
         &mut self,
         change: PackChange,
     ) -> (Result<(), ServiceError>, Option<Logged>) {
-        let (name, pack) = match self.decide_pack(change) {
+        let packs = match self.decide_pack(change) {
             Ok(decided) => decided,
             Err(error) => return (Err(error), None),
         };
         self.writes_at(ARCHIVE);
-        let value = pack.map(|pack| pack.encode());
-        let logged = Logged::Governance {
-            partition: Partition::parse(name.as_bytes()),
-            kind: Kind::Pack.tag(),
-            name: name.clone().into_bytes(),
-            value: value.clone(),
-        };
-        self.store_governance((Kind::Pack, name.into_bytes()), value);
-        (Ok(()), Some(logged))
+        let mut logged = Vec::with_capacity(packs.len());
+        for (name, pack) in packs {
+            let value = pack.map(|pack| pack.encode());
+            logged.push(Logged::Governance {
+                partition: Partition::parse(name.as_bytes()),
+                kind: Kind::Pack.tag(),
+                name: name.clone().into_bytes(),
+                value: value.clone(),
+            });
+            self.store_governance((Kind::Pack, name.into_bytes()), value);
+        }
+        let one = (logged.len() == 1).then(|| logged.pop()).flatten();
+        (Ok(()), Some(one.unwrap_or(Logged::Group(logged))))
     }
 }

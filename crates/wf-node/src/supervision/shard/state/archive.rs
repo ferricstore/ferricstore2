@@ -12,6 +12,7 @@ use super::value::Unread;
 use super::{Key, Logged, Parts, ShardState, flow_key};
 
 mod body;
+mod erase;
 mod restore;
 mod shown;
 #[cfg(test)]

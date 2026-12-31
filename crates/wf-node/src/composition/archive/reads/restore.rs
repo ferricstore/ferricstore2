@@ -51,21 +51,16 @@ impl Search<'_> {
 }
 
 /// Answers `FLOW.ARCHIVE.RESTORE`.
-pub(in crate::composition) fn restore(router: &Arc<Router>, restore: Restore, reply: Reply<Term>) {
+pub(in super::super) fn restore(router: &Arc<Router>, restore: Restore, reply: Reply<Term>) {
     let partition = Partition::for_new_flow(&restore.id, restore.partition_key.as_deref());
     let index = router.route(&partition);
     if let Err(error) = router.admit([index], Class::New) {
         return reply(Err(error));
     }
-    // The archive is the router's, and what waits for its threads the archive's.
-    let node = Arc::downgrade(router);
-    ask(router, reply, move |search, _, reply| {
+    ask(router, reply, move |router, search, reply, _| {
         let (held, unreadable) = match search.restorable(&restore, &partition) {
             Ok(found) => found,
             Err(error) => return reply(Err(error)),
-        };
-        let Some(router) = node.upgrade() else {
-            return reply(Err(ServiceError::Unavailable));
         };
         // The search may have taken seconds.
         if let Err(error) = router.admit([index], Class::New) {
@@ -85,9 +80,12 @@ pub(in crate::composition) fn restore(router: &Arc<Router>, restore: Restore, re
             }));
         });
         let restore = Box::new(restore);
-        router.send(
-            index,
-            Request::Archive(ArchiveOp::Restore { restore, done }),
-        );
+        let packs = Arc::clone(&router.packs);
+        let restore = ArchiveOp::Restore {
+            restore,
+            packs,
+            done,
+        };
+        router.send(index, Request::Archive(restore));
     });
 }

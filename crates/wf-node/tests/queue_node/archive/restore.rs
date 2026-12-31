@@ -27,7 +27,7 @@ use super::{
 const GOES: &str = "terminal_retention_until_ms";
 
 /// Asks for Flow `id` of partition `p` back.
-fn restore(node: &QueueNode, id: &str, more: &[(&str, Term)]) -> TestResult<Answer> {
+pub(super) fn restore(node: &QueueNode, id: &str, more: &[(&str, Term)]) -> TestResult<Answer> {
     let mut asked = vec![("id", text(id)), ("partition_key", text("p"))];
     asked.extend_from_slice(more);
     run(node, "FLOW.ARCHIVE.RESTORE", &asked)
@@ -58,7 +58,7 @@ fn listed(node: &QueueNode) -> TestResult<usize> {
 }
 
 /// Waits until `node` has Flow `id` no more.
-fn until_gone(node: &QueueNode, id: &str) -> TestResult {
+pub(super) fn until_gone(node: &QueueNode, id: &str) -> TestResult {
     until(node, |told| {
         Ok(count(told, "audit", "waiting")? == 0 && !has(node, id)?)
     })?;

@@ -111,12 +111,17 @@ fn flow((name, pack): &Named, index: &Index, entry: &Entry) -> Term {
 impl Search<'_> {
     pub(super) fn list(&self, list: &List) -> Result<Term, ServiceError> {
         let after = list.after.as_ref();
-        let packs = self.packs.stored(|name, pack: &Stored| {
+        let wanted = |name: &str, pack: &Stored| {
             let types = pack.types.as_ref();
             after.is_none_or(|after| name <= after.pack.as_str())
                 && types.is_none_or(|types| types.contains(&list.flow_type))
                 && list.finished.meets(pack.finished_ms)
-        });
+        };
+        let packs = || self.packs.stored(wanted);
+        self.current(packs, |packs| self.list_of(list, packs))
+    }
+
+    fn list_of(&self, list: &List, packs: &[Named]) -> Result<Term, ServiceError> {
         let mut answer = Answer {
             list,
             partition: list.partition_key.as_deref().map(Partition::parse),

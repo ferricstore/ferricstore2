@@ -35,12 +35,14 @@
 mod bytes;
 mod filter;
 mod index;
+mod rest;
 mod write;
 
 use std::fmt;
 
 pub use filter::Filter;
 pub use index::{Entry, Index, Place};
+pub use rest::{Rest, index_without, without};
 pub use write::{Packed, Packer, Summary};
 
 use bytes::Reader;

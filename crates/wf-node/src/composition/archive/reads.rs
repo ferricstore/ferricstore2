@@ -1,13 +1,16 @@
-//! `FLOW.ARCHIVE.GET`, `FLOW.ARCHIVE.LIST` and `FLOW.ARCHIVE.RESTORE` (ADR-068,
-//! decisions 11 to 15): the registry says which packs there are, and a thread of
-//! the archive reads of them what it takes.
+//! `FLOW.ARCHIVE.GET`, `FLOW.ARCHIVE.LIST`, `FLOW.ARCHIVE.RESTORE` and
+//! `FLOW.ARCHIVE.ERASE` (ADR-068, decisions 11 to 16): the registry says which
+//! packs there are, and a thread of the archive reads of them what it takes.
 
+mod again;
+mod erase;
 mod get;
 mod list;
 mod restore;
 #[cfg(test)]
 mod tests;
 
+use std::cell::Cell;
 use std::ops::Range;
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
@@ -22,7 +25,7 @@ use wf_ports::archive::{Part, StoreError};
 
 use crate::composition::router::Router;
 use crate::supervision::packs::Packs;
-use crate::supervision::shard::{ArchiveOp, Request};
+use crate::supervision::shard::{ArchiveOp, Done, Request};
 
 use super::cache::{Cache, Known, Shelf};
 use super::{Archive, names, no_archive};
@@ -40,7 +43,14 @@ type Named = (String, Arc<Pack>);
 struct Search<'a> {
     archive: &'a Archive,
     packs: &'a Packs,
+    /// Tells it when every pack the group stored until then is shown.
+    shown: &'a dyn Fn(Done<u64>),
+    /// When it was asked for, before it was sure which packs there are.
+    asked: Instant,
     began: Instant,
+    /// Whether something of a pack was not in the store that may have been when
+    /// it was asked for.
+    missed: Cell<bool>,
 }
 
 /// What there is of a pack.
@@ -175,6 +185,15 @@ impl Search<'_> {
         Answers(read.into_iter())
     }
 
+    /// It was seen then that something of a pack is not in the store. When that
+    /// was before it was asked for no erase deleted it: the pack was stored since.
+    fn gone<T>(&self, seen: Instant) -> Found<T> {
+        if seen >= self.asked {
+            self.missed.set(true);
+        }
+        Found::Gone
+    }
+
     /// The object with the Flows of a pack, and the one with its index.
     fn objects(&self, (name, pack): &Named) -> [String; 2] {
         names::of(&self.archive.config.prefix, &pack.class, name)
@@ -191,8 +210,9 @@ impl Search<'_> {
         let bytes = match self.heard(bytes)? {
             Ok(bytes) => bytes,
             Err(StoreError::Missing) => {
-                self.archive.cache().gone(&pack.0, Instant::now());
-                return Ok(Found::Gone);
+                let now = Instant::now();
+                self.archive.cache().gone(&pack.0, now);
+                return Ok(self.gone(now));
             }
             Err(why) => return unreadable(&why),
         };
@@ -215,7 +235,7 @@ impl Search<'_> {
         let known = packs.iter().map(|(name, _)| {
             cache.known(T::shelf, name, now).map(|known| match known {
                 Known::Here(piece) => Found::Here(piece),
-                Known::Gone => Found::Gone,
+                Known::Gone(seen) => self.gone(seen),
             })
         });
         let known: Vec<_> = known.collect();
@@ -239,17 +259,30 @@ impl Search<'_> {
     }
 }
 
+/// Calls `done` once every pack that the group stored before is shown here: a
+/// member that does not lead may be behind, and what it misses in the store was
+/// replaced by one it does not know yet.
+fn when_shown(router: &Arc<Router>, done: Done<u64>) {
+    let member = Arc::clone(router);
+    router.when_readable(Box::new(move |readable| match readable {
+        Ok(()) => member.send(0, Request::Archive(ArchiveOp::Ready { done })),
+        Err(error) => done(Err(error)),
+    }));
+}
+
 /// Has a thread of the archive give `reply` its answer once shard 0 said that
 /// every pack stored before is shown, and what the node's retention is.
 fn ask(
-    router: &Router,
+    router: &Arc<Router>,
     reply: Reply<Term>,
-    answer: impl FnOnce(&Search<'_>, u64, Reply<Term>) + Send + 'static,
+    answer: impl FnOnce(&Arc<Router>, &Search<'_>, Reply<Term>, u64) + Send + 'static,
 ) {
     let Some(archive) = router.archive.get().map(Arc::clone) else {
         return reply(Err(no_archive()));
     };
-    let packs = Arc::clone(&router.packs);
+    // The archive is the router's, and what waits for its threads the archive's.
+    let node = Arc::downgrade(router);
+    let came = Instant::now();
     let done = Box::new(move |ready: Result<u64, ServiceError>| {
         let retention_ms = match ready {
             Ok(retention_ms) => retention_ms,
@@ -260,29 +293,37 @@ fn ask(
             if let Err(error) = may {
                 return reply(Err(error));
             }
+            let Some(router) = node.upgrade() else {
+                return reply(Err(ServiceError::Unavailable));
+            };
+            let shown = |done| when_shown(&router, done);
             let search = Search {
                 archive: &archive,
-                packs: &packs,
+                packs: &router.packs,
+                shown: &shown,
+                asked: came,
                 began: Instant::now(),
+                missed: Cell::new(false),
             };
-            answer(&search, retention_ms, reply);
+            answer(&router, &search, reply, retention_ms);
         }));
     });
     router.send(0, Request::Archive(ArchiveOp::Ready { done }));
 }
 
-pub(in crate::composition) use restore::restore;
+pub(super) use erase::erase;
+pub(super) use restore::restore;
 
 /// Answers `FLOW.ARCHIVE.GET`.
-pub(in crate::composition) fn get(router: &Router, get: Get, reply: Reply<Term>) {
-    ask(router, reply, move |search, retention_ms, reply| {
+pub(super) fn get(router: &Arc<Router>, get: Get, reply: Reply<Term>) {
+    ask(router, reply, move |_, search, reply, retention_ms| {
         reply(search.get(&get, retention_ms));
     });
 }
 
 /// Answers `FLOW.ARCHIVE.LIST`.
-pub(in crate::composition) fn list(router: &Router, list: List, reply: Reply<Term>) {
-    ask(router, reply, move |search, _, reply| {
+pub(super) fn list(router: &Arc<Router>, list: List, reply: Reply<Term>) {
+    ask(router, reply, move |_, search, reply, _| {
         reply(search.list(&list));
     });
 }

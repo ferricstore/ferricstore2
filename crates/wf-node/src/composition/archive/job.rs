@@ -102,6 +102,7 @@ impl Job<'_> {
 
     /// Changes which packs there are.
     pub(super) fn change(&self, change: PackChange) -> Result<(), Ended> {
+        let change = Box::new(change);
         self.archive(0, |done| ArchiveOp::Pack { change, done })
     }
 
@@ -121,14 +122,56 @@ impl Job<'_> {
         Ok(())
     }
 
-    /// Writes the objects of a pack that was begun.
-    fn write(&self, [data, index]: &[String; 2], objects: Objects) -> Result<Summary, Ended> {
+    /// Begins the pack `name` of `class`, which is added to `tried` before, and
+    /// writes its objects; what the registry is to say of it once it is stored.
+    pub(super) fn put(
+        &self,
+        (name, class): (&str, &str),
+        objects: Objects,
+        tried: &mut Vec<String>,
+    ) -> Result<Stored, Ended> {
+        tried.push(name.to_owned());
+        self.change(PackChange::Begin {
+            name: name.to_owned(),
+            class: class.to_owned(),
+            at: wall_ms(),
+        })?;
         let store = &self.archive.config.store;
+        let [data, index] = names::of(&self.archive.config.prefix, class, name);
+        // One whose Flows a rule of the bucket deleted has an index alone.
+        if !objects.data.is_empty() {
+            self.going()?;
+            self.stored(store.put(&data, objects.data))?;
+        }
         self.going()?;
-        self.stored(store.put(data, objects.data))?;
-        self.going()?;
-        self.stored(store.put(index, objects.index))?;
-        Ok(objects.summary)
+        self.stored(store.put(&index, objects.index))?;
+        Ok(stored(objects.summary))
+    }
+
+    /// Deletes what there is of the packs that were begun and will not be
+    /// stored: those of `tried`, which this node began itself or gave up, and
+    /// those that another member began too long ago. The log says first that they
+    /// are given up, so that whoever began one and is still at it cannot store it
+    /// any more. Every change of a pack that shows must be in the log by now.
+    pub(super) fn delete_left(&self, tried: &mut Vec<String>) -> Result<(), Ended> {
+        let config = &self.archive.config;
+        for (name, pack) in self.router.packs.begun() {
+            let since = wall_ms().saturating_sub(pack.begun_at_ms);
+            let old = Duration::from_millis(since) >= config.abandoned_after;
+            if !old && !tried.contains(&name) {
+                continue;
+            }
+            if !pack.given_up {
+                self.change(PackChange::GiveUp { name: name.clone() })?;
+            }
+            for object in names::of(&config.prefix, &pack.class, &name) {
+                self.going()?;
+                self.stored(config.store.delete(&object))?;
+            }
+            self.change(PackChange::Forget { name })?;
+        }
+        tried.clear();
+        Ok(())
     }
 
     /// Makes one pack of what waits for `class` on `shards`, whose name is added
@@ -148,28 +191,19 @@ impl Job<'_> {
         }
         let full = |error: wf_archive::pack::PackError| Ended::Failed(error.to_string());
         let objects = filled.packer.finish().map_err(full)?;
-        let at = wall_ms();
         // The order of the names is the order of the packs.
         let last = self.router.packs.last();
-        let name = uuid::new(uuid::after(at, last.as_deref()))
+        let name = uuid::new(uuid::after(wall_ms(), last.as_deref()))
             .ok_or_else(|| Ended::Failed("the system gave no random bytes".to_owned()))?;
-        tried.push(name.clone());
-        self.change(PackChange::Begin {
-            name: name.clone(),
-            class: class.to_owned(),
-            at,
-        })?;
-        let names = names::of(&self.archive.config.prefix, class, &name);
-        let summary = self.write(&names, objects)?;
+        let stored = self.put((&name, class), objects, tried)?;
         let said = format!(
             "{} finished Flows of the class {class} are in a pack, {} bytes of {}",
-            summary.flows,
-            summary.data_bytes.saturating_add(summary.index_bytes),
-            summary.raw_bytes,
+            stored.flows,
+            stored.data_bytes.saturating_add(stored.index_bytes),
+            stored.raw_bytes,
         );
-        let stored = stored(summary);
+        let [data, _] = names::of(&self.archive.config.prefix, class, &name);
         self.change(PackChange::Store { name, stored })?;
-        let [data, _] = names;
         tracing::info!("{said}, {data}, after {} ms", started.elapsed().as_millis());
         for (index, gone) in filled.gone {
             self.remove(index, &gone)?;

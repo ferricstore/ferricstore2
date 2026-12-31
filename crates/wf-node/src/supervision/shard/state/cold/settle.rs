@@ -12,8 +12,8 @@ use wf_storage::cold::{ColdStore, Location, PackedColdBatch, checksum};
 use super::super::super::image::{self, Kept};
 use super::super::{Entry, Key, ShardState, size};
 use super::answer::{Answer, HeldAnswer, add_release};
-use super::listed::Mark;
-use super::{HOUR_MS, Stub, form, values};
+use super::seen::{Ack, Seen, from_pack, make_stub};
+use super::{HOUR_MS, form};
 
 /// The keys a list of Flows that finished keeps room for once it is empty.
 const KEPT_ROOM: usize = 4_096;
@@ -104,69 +104,9 @@ pub(in super::super) fn image_of(
     Some(framed.split_off(8))
 }
 
-/// A stub from already-interned `(flow_type, state)` ids; none when the
-/// file or offset of `loc` does not fit the stub's 32 bits (ADR-026).
-pub(super) fn stub_with_ids(
-    loc: Location,
-    (flow_type, state): (u32, u32),
-    (updated_at, sequence, priority, removal): (u64, u64, u8, u64),
-    (history, values): (u64, u64),
-) -> Option<Stub> {
-    let (Ok(file), Ok(offset)) = (u32::try_from(loc.file), u32::try_from(loc.offset)) else {
-        return None;
-    };
-    Some(Stub {
-        file,
-        offset,
-        length: loc.length,
-        flow_type,
-        state,
-        updated_at,
-        sequence,
-        priority,
-        removal,
-        history: u32::try_from(history).unwrap_or(u32::MAX),
-        values: u32::try_from(values).unwrap_or(u32::MAX),
-        mark: Mark::NEW,
-        restored: false,
-    })
-}
-
 /// A finished Flow's packed metadata: `(removal_hour, image_len)` and whether
-/// its image has a form of [`LISTS`], its version and removal time.
-type Encoded = (((u64, u32), bool), u64, u64);
-
-/// A durable image of a Flow that finished, as the writer thread answers.
-pub(in super::super) struct Ack {
-    pub(in super::super) key: Key,
-    pub(in super::super) version: u64,
-    pub(in super::super) location: Location,
-    pub(in super::super) removal: u64,
-}
-
-fn make_stub(
-    retention_ms: u64,
-    (version, location, removal): (u64, Location, u64),
-    entry: &super::super::Entry,
-) -> Option<Stub> {
-    let matches = entry.record.version() == version
-        && super::super::retention::removal_slot_of(retention_ms, entry).map(|(until, _)| until)
-            == Some(removal);
-    if !matches {
-        return None;
-    }
-    stub_with_ids(
-        location,
-        (entry.type_id, entry.state_id),
-        (
-            entry.record.updated_at().get(),
-            entry.sequence,
-            entry.priority,
-            removal,
-        ),
-        (u64::from(entry.history.len()), u64::from(values(entry))),
-    )
-}
+/// its image has a form of [`LISTS`], and what it was then.
+type Encoded = (((u64, u32), bool), Seen);
 
 impl ShardState {
     /// Whether this shard has any pending warm entries, cold acks, demotions,
@@ -234,12 +174,11 @@ impl ShardState {
                 self.cold.kept.push(key);
                 continue;
             }
-            if let Some(((hour_len, shares), version, removal)) =
-                self.encode_cold_into(&mut bytes, &key, entry)
+            if let Some(((hour_len, shares), seen)) = self.encode_cold_into(&mut bytes, &key, entry)
             {
                 shared |= shares;
                 items.push(hour_len);
-                pending.push((key, version, removal));
+                pending.push((key, seen));
             }
         }
         if self.cold.demote.is_empty() && self.cold.demote.capacity() > KEPT_ROOM {
@@ -263,11 +202,10 @@ impl ShardState {
                     Ok(locations) => pending
                         .into_iter()
                         .zip(locations)
-                        .map(|((key, version, removal), location)| Ack {
+                        .map(|((key, seen), location)| Ack {
                             key,
-                            version,
+                            seen,
                             location,
-                            removal,
                         })
                         .collect(),
                     // Not written: the Flows stay in memory.
@@ -337,8 +275,11 @@ impl ShardState {
         let len = encode_framed_image_into(out, key, entry, form)?;
         Some((
             ((removal / HOUR_MS, len), shares),
-            entry.record.version(),
-            removal,
+            Seen {
+                version: entry.record.version(),
+                removal,
+                from_pack: from_pack(entry).cloned().map(Box::new),
+            },
         ))
     }
 
@@ -368,18 +309,21 @@ impl ShardState {
         let listing = self.tracks_fresh_stubs();
         let mut releases: Vec<(u64, u64)> = Vec::new();
         for ack in acks {
-            let (key, version, location, removal) =
-                (ack.key, ack.version, ack.location, ack.removal);
+            let Ack {
+                key,
+                seen,
+                location,
+            } = ack;
             if u32::try_from(location.file).is_err() || u32::try_from(location.offset).is_err() {
                 let _ = self.warn_overflow_once(location);
                 add_release(&mut releases, location.file);
                 continue;
             }
             let listed_key = listing.then(|| key.clone());
-            let mut ends = (removal, 0);
+            let mut ends = (seen.removal, 0);
             let demoted = self.records.demote_if(key, |entry| {
                 ends.1 = entry.sequence;
-                make_stub(retention_ms, (version, location, removal), entry)
+                make_stub(retention_ms, (&seen, location), entry)
             });
             if !demoted {
                 add_release(&mut releases, location.file);

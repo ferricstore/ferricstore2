@@ -178,6 +178,9 @@ start it without `--hold`.
 the original was writing when the backup was taken and has stored since. A node
 that takes the original's place keeps the original's.
 
+**With finished Flows in S3**, make the bucket fit the moment you restored
+[before you start the node](#erased-flows-versions-and-backups).
+
 A restored directory backs itself up under an id of its own, beside the first
 one. With several in one directory, `--node <id>` says which is meant; `backup
 list` names them.
@@ -231,13 +234,11 @@ Then name a class in a type's [policy](../docs/commands/policies.md#flowpolicyse
 [Keeping finished Flows](../docs/commands/archive.md), and how they are read
 back.
 
-**The bucket.** Every class is a folder below the prefix, so a rule of the bucket
-can move `production/audit/flows/` to a cheaper storage class after a while and let
-`production/short-term/` expire after a year. Move only `flows/` to a class whose
-objects must be thawed before they are read, such as Glacier Deep Archive: a search
-reads `index/`, which is small. The node never deletes a pack that
-is stored: what a rule deletes is gone. The node needs `s3:PutObject`, `s3:GetObject` and
-`s3:DeleteObject` below the prefix. It does not list the bucket.
+**The bucket.** The node needs `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject`
+below the prefix. It does not list the bucket. It deletes a pack that is stored
+only when somebody [erases a Flow](../docs/commands/archive.md#flowarchiveerase)
+in it: the others are written to a new pack first. How long packs stay, and what
+they cost, is up to [the rules of the bucket](#rules-of-the-bucket).
 
 **The prefix** belongs to one node or one group, and stays the same as long as its
 data does: the node knows its packs by name, not by address. Give a node made
@@ -269,6 +270,86 @@ an hour (`FERRICSTORE_ARCHIVE_MAX_WAIT_MS`), or once there are 64 MiB or 100,000
 them. A pack is two objects, `<class>/flows/<year>/<month>/<day>/<id>.fpk` with
 the Flows and `<class>/index/.../<id>.fpi` with what is in it, compressed and
 with a checksum for every 64 KiB.
+
+### Rules of the bucket
+
+Every class is a folder below the prefix, so each can have its own rules. These
+make `audit` cheaper after 90 days, delete `short-term` after a year, and delete
+what a bucket with versioning keeps of deleted packs:
+
+```json
+{"Rules": [
+  {"ID": "audit-cheaper", "Status": "Enabled",
+   "Filter": {"Prefix": "production/audit/flows/"},
+   "Transitions": [{"Days": 90, "StorageClass": "GLACIER_IR"}]},
+  {"ID": "short-term-ends", "Status": "Enabled",
+   "Filter": {"Prefix": "production/short-term/"},
+   "Expiration": {"Days": 365}},
+  {"ID": "old-versions", "Status": "Enabled",
+   "Filter": {"Prefix": "production/"},
+   "NoncurrentVersionExpiration": {"NoncurrentDays": 8},
+   "Expiration": {"ExpiredObjectDeleteMarker": true}}
+]}
+```
+
+```sh
+aws s3api put-bucket-lifecycle-configuration --bucket my-flows \
+  --lifecycle-configuration file://rules.json
+```
+
+It takes the place of all rules the bucket has, so add those you want to keep.
+
+- **Days count from when the pack was stored**, not from when a Flow finished. They
+  start again for the other Flows of a pack that one was erased from.
+- **Move only `flows/`**, never `index/`: every search reads the indexes, and they are
+  small.
+- **Glacier Instant Retrieval (`GLACIER_IR`) is read as before.** Glacier Flexible
+  Retrieval and Deep Archive are not: a Flow there is still listed, but to read it,
+  bring it back or erase it you first thaw the object that the error names, with
+  `aws s3api restore-object`. Leave them for classes nobody will ask you to erase from.
+- **S3 moves no object below 128 KB** unless the rule says so.
+- **A rule that deletes is the end** of these Flows. Nothing else has them.
+
+### Erased Flows, versions and backups
+
+A [backup](#backup-and-restore) has the node's list of its packs, not the packs. One
+from before an erase still lists the pack that the erase deleted, and not the one
+that took its place. A node restored from it does not find the other Flows of that
+pack, up to 100,000.
+
+So when you have both, backups and Flows to erase, **turn on versioning** and keep old
+versions for a day longer than your backups (`FERRICSTORE_BACKUP_KEEP_DAYS`), as the
+rule above does. An erased Flow stays in both until they end:
+
+```sh
+aws s3api put-bucket-versioning --bucket my-flows \
+  --versioning-configuration Status=Enabled
+```
+
+After a [restore](#backup-and-restore), while no node uses this prefix, make the bucket
+fit the moment that `restore` printed. First take back what was deleted since then:
+
+```sh
+bucket=my-flows prefix=production/ at=2026-01-31T09:29:58.417Z
+aws s3api list-object-versions --bucket $bucket --prefix $prefix --output text \
+  --query "DeleteMarkers[?IsLatest && LastModified>'$at'].[Key,VersionId]" |
+while read -r key version; do
+  [ -z "$version" ] || aws s3api delete-object --bucket $bucket --key "$key" --version-id "$version"
+done
+```
+
+Then list what was stored since then:
+
+```sh
+aws s3api list-objects-v2 --bucket $bucket --prefix $prefix --output text \
+  --query "Contents[?LastModified>'$at'].[Key]"
+```
+
+The restored node does not know these packs, so it neither reads nor erases what is
+in them. What it had itself at that moment it packs again. Flows that began and ended
+after it are only here: move the objects out of the prefix if you may need them,
+else delete them. At the end start the node, and **erase again** what was erased since
+that moment: it is back.
 
 ## A group: how members find each other
 

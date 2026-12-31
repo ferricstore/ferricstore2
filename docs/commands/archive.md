@@ -13,6 +13,7 @@ them go. An operator [sets the bucket and the classes](../../deploy/README.md#fi
 | see which Flows are kept | [`FLOW.ARCHIVE.LIST`](#flowarchivelist) |
 | bring one back, to rewind it or to query it | [`FLOW.ARCHIVE.RESTORE`](#flowarchiverestore) |
 | see how much is kept and what waits | [`FLOW.ARCHIVE.STATUS`](#flowarchivestatus) |
+| delete one for good | [`FLOW.ARCHIVE.ERASE`](#flowarchiveerase) |
 
 How it goes:
 
@@ -218,4 +219,64 @@ the leader answers.
    {"class": "audit", "packs": 1, "flows": 1, "begun": 0,
     "finished_from_ms": 1798149437993, "finished_to_ms": 1798149437993, "unreadable": 0,
     "waiting": 0, "waiting_bytes": 0, "waiting_since_ms": null, ...}]}
+```
+
+## FLOW.ARCHIVE.ERASE
+
+Takes one Flow out of the archive for good. Use it when somebody asks you to
+delete what you keep of them. **It cannot be taken back.**
+
+```text
+FLOW.ARCHIVE.ERASE <id> [PARTITION <key>] [FROM <ms>] [TO <ms>]
+```
+
+| Option | Typed name | What it does | Default |
+|---|---|---|---|
+| `PARTITION` | `partition_key` | The partition it was made with. A Flow made with one is not found without it. | none |
+| `FROM`, `TO` | `from_ms`, `to_ms` | Only runs that finished between these times, both included. | every run of the id |
+
+**Answer:** `flows` and `packs`, how many it was taken out of how many; and `node`,
+what the node still has of the id:
+
+| `node` | What it means |
+|---|---|
+| `null` | nothing |
+| `finished` | It finished and its retention has not ended. It goes then, and is not archived unless something is done to it before. |
+| `running` | It runs. It is archived when it ends: erase it then. |
+
+- **The answer comes when it is done**: each pack that had the Flow is written again
+  without it, and the old one is deleted from the bucket. All others stay as they were,
+  and can be read all the time.
+- **An error means that something is left.** What could be done is done. Send it again
+  once the reason is gone; it goes on from there. When nothing is found any more the
+  answer has zeros and is no error.
+- **A pack that is damaged or has to be thawed** cannot be written again. The error names
+  the object: thaw it, or delete it if you can do without the Flows in it.
+- **It takes a second or so for each pack**, and one runs at a time: another is answered
+  `busy`, as one that has to wait more than 10 seconds for a pack that is being made.
+- **Not reached**: copies of its values in other Flows that refer to them, your backups,
+  and versions that the bucket keeps, until they end. The node's own files have it until
+  they are compacted.
+- **After a restore from a backup** that is older than the erase, the Flow is back: erase it
+  again. The rest of its pack needs
+  [the bucket's versions](../../deploy/README.md#erased-flows-versions-and-backups).
+- **The rest of the pack are new objects** for the bucket, so a rule counts their age anew.
+
+It needs the right to `FLUSHALL`, which `+@admin` and `+@dangerous` give, and to read
+and write the partition, or every key without one. In a group the leader answers.
+
+| Error | Why |
+|---|---|
+| `ERR not all is erased: ... was begun and not finished, and may have it; ...` | A node ended while it made a pack. What there is of it is deleted at the time the error says. |
+| `ERR not all is erased: <object>: ...` | This object is damaged, or has to be thawed. |
+| `ERR not all is erased: there are packs it did not look into in 20 seconds; ask again` | There are many packs, or the bucket is slow. |
+| `ERR the archive cannot be read now: ...` | The bucket does not answer. |
+
+```fs
+> ["FLOW.ARCHIVE.ERASE", "invoice-7", "PARTITION", "acme"]
+{"flows": 1, "packs": 1, "node": "finished"}
+> ["FLOW.ARCHIVE.GET", "invoice-7", "PARTITION", "acme"]
+null
+> ["FLOW.ARCHIVE.ERASE", "invoice-7", "PARTITION", "acme"]
+{"flows": 0, "packs": 0, "node": "finished"}
 ```

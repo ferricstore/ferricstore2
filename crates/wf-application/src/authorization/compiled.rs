@@ -172,6 +172,8 @@ fn permitted_as(command: &str) -> &str {
         "FLOW.ARCHIVE.GET" => "FLOW.GET",
         "FLOW.ARCHIVE.LIST" => "FLOW.QUERY",
         "FLOW.ARCHIVE.RESTORE" => "FLOW.CREATE",
+        // Who may take all there is away may take one: no worker's rules name it.
+        "FLOW.ARCHIVE.ERASE" => "FLUSHALL",
         _ => command,
     }
 }

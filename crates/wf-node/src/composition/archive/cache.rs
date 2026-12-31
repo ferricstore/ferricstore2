@@ -106,7 +106,8 @@ impl<T> Shelf<T> {
 /// What is known of a pack without a look at the store.
 pub(super) enum Known<T> {
     Here(Arc<T>),
-    Gone,
+    /// It is gone, which was seen then.
+    Gone(Instant),
 }
 
 /// Everything that is kept.
@@ -140,7 +141,7 @@ impl Cache {
     ) -> Option<Known<T>> {
         if let Some(seen) = self.gone.get(name) {
             if now.saturating_duration_since(*seen) < GONE {
-                return Some(Known::Gone);
+                return Some(Known::Gone(*seen));
             }
             self.gone.remove(name);
         }

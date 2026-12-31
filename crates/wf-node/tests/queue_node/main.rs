@@ -154,7 +154,8 @@ fn call<T: Send + 'static>(start: impl FnOnce(Reply<T>)) -> TestResult<Result<T,
         // The test may have timed out and dropped the receiver.
         let _delivered = sender.send(result);
     }));
-    Ok(receiver.recv_timeout(Duration::from_secs(20))?)
+    // Longer than the 20 seconds the archive may take.
+    Ok(receiver.recv_timeout(Duration::from_secs(30))?)
 }
 
 fn flow(id: &str) -> NewFlow {

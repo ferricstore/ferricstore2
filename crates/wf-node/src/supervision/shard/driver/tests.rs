@@ -81,11 +81,11 @@ fn request(n: usize, create: bool, answers: &mpsc::Sender<(usize, bool)>) -> Tes
 fn begin(n: usize, answers: &mpsc::Sender<(usize, bool)>) -> Request {
     let answers = answers.clone();
     Request::Archive(ArchiveOp::Pack {
-        change: PackChange::Begin {
+        change: Box::new(PackChange::Begin {
             name: "0192e1a0-1234-7fff-bfff-ffffffffffff".to_owned(),
             class: "audit".to_owned(),
             at: 1,
-        },
+        }),
         done: Box::new(move |answer| {
             let _sent = answers.send((n, answer.is_ok()));
         }),

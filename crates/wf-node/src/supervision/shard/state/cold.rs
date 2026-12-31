@@ -38,6 +38,7 @@ pub(super) mod listed;
 pub(super) mod names;
 pub(crate) mod pace;
 mod parts;
+pub(super) mod seen;
 pub(super) mod settle;
 
 use answer::HeldAnswer;
@@ -60,7 +61,7 @@ pub(super) struct Stub {
     /// packs them with its other fields. File and offset take 32 bits,
     /// which the cold writer keeps (a file is closed once past its cap and
     /// its ids count up from the largest one on disk plus one);
-    /// [`settle::stub_with_ids`] refuses a
+    /// [`seen::stub_with_ids`] refuses a
     /// location beyond them rather than cut it.
     file: u32,
     offset: u32,
@@ -364,7 +365,7 @@ impl ShardState {
         counts: (u64, u64),
     ) -> Option<Stub> {
         let ids = (self.names.id(flow_type)?, self.names.id(state)?);
-        settle::stub_with_ids(location, ids, fields, counts).or_else(|| {
+        seen::stub_with_ids(location, ids, fields, counts).or_else(|| {
             let _ = self.warn_overflow_once(location);
             None
         })

@@ -13,6 +13,7 @@ use super::flow_release::{Answer, field, map, run, text};
 use super::{TestResult, directory, open};
 
 mod aside;
+mod erase;
 mod packs;
 mod policy;
 mod read;

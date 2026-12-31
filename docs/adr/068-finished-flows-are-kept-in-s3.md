@@ -120,12 +120,29 @@ about 700 MB/s of one core. So: **64 KiB blocks, level 3, in the order they come
     - **The Flow remembers its pack and its version then.** When its retention ends and it is still that version, and the pack is there and of the class its type names, it goes without a second
       pack. Otherwise a list would tell it twice, an old run of an id would become the last one, and a new pack would start the bucket's rule again. One that changed is archived as any other.
       So the age of the first pack decides how long the bucket has it, also while it is back.
-16. **`FLOW.ARCHIVE.ERASE id [PARTITION p]`** takes one Flow out of every pack that has it, by writing those again without it.
+16. **`FLOW.ARCHIVE.ERASE id [PARTITION p] [FROM ms] [TO ms]`** takes a Flow out of every pack that has it: every run of the id, or those that finished in that time. The answer tells how many
+    Flows and packs that were, and whether the node has one of the id. Nothing found is no error, so it can be asked again.
+    - **A pack is written again without the Flow**, under a new name, and one change of the log says that the new one is stored and the old one given up. No read finds both or neither. Then the old
+      objects are deleted, as those of any pack that is given up, also by a later leader. A pack that had nothing else is only given up. One whose Flows a rule deleted, and whose index is there, gets a new index.
+    - **The new name comes just before the old one**: the same millisecond, and random bits a little below. So the order of the packs stays, and with it which run of an id is the last. No two packs that
+      were begun have the same millisecond (decision 8), so packs that do are the same pack, written again.
+    - **It answers only when it is done.** A pack that is frozen, damaged or cannot be read, one that another member began and did not finish, and more to do than 20 seconds allow are errors that say what is
+      left. What could be done is done by then, and asking again goes on from there. "Erased" that is not is the one wrong answer this command must never give.
+    - **A finished Flow of the id that is still on the node** stays until its retention ends and is not archived then, unless something is done to it. It is marked as one that came back from a pack
+      that is none. The mark is no new version, so an image that was on its way to disk without it counts as an old one. One that runs is told as `running`: it is archived when it ends.
+    - **The archiver and an erase take turns**, so neither sees half of what the other does: the archiver's is one pack long, an erase's all it does. Who waits has the next one. Another erase, and one that
+      waited 10 seconds, are told to come back. A restore that found its Flow in a pack that was written again meanwhile is refused, to be asked again.
+    - **A read that misses an object asks which packs there are once more**, after all that was committed by then is shown: a member that does not lead asks the leader, as at the start of each read. If one it
+      looked at is not there any more it looks again. So a Flow whose pack is written again is never told as gone.
+    - **What it does not reach**: a copy of its values in other Flows that refer to them, backups and versions that the bucket keeps, and files of the node that still have the image until they are compacted.
+      The others in the pack are new objects for the bucket, so the age of a rule starts again for them.
+    - **A backup from before an erase** lists the pack that the erase deleted, and not the one that took its place. A node restored from it finds the rest of that pack only if the bucket kept the old
+      version. So the guide asks who has backups and erases for a bucket with versioning whose old versions stay as long as the backups, and says how to make the bucket fit the restored moment.
 17. **`FLOW.GET` never looks in the archive**, so it never waits for S3.
 18. Any member that has the store's settings answers GET and LIST. STATUS is the leader's, for only it knows what waits. The reads run on
     four threads of their own; 64 may wait, for 10 seconds, and the next is told to come back. One search ends after about 20 seconds. **Before it looks, shard 0 says that every change of a pack
     before it is shown**, on a follower once it applied what the leader had committed, so a Flow is never told as neither here nor there to who asks one after the other.
-19. **Rights**: as `FLOW.GET` on the Flow's partition, and for a login of some types the type found there. `RESTORE` as a create. `ERASE` needs `+@admin`.
+19. **Rights**: as `FLOW.GET` on the Flow's partition, and for a login of some types the type found there. `RESTORE` as a create. `ERASE` as `FLUSHALL`, which `+@admin` and `+@dangerous` have and nobody gives to a worker.
 
 **The store**
 
@@ -168,6 +185,8 @@ their renewal, each to be kept right for years. That is the larger risk.
 - *Our own S3 client.* Signing is small; roles, instance credentials and their renewal are not.
 - *Every member uploads its own.* Three times the cost, and three truths.
 - *Take the Flows out of memory while they wait*, by a list on disk. They wait an hour at most when the store is well.
+- *A small object in place of an erased pack's index, that says where the rest went*, so that a node restored from an older backup finds it. It would have to stay as long as any backup, which
+  the node does not know, and packs stored after that moment would still be unknown to the restored node. Versions of the bucket solve both, and have a rule that ends them.
 - *The archive by an export outside the node.* It cannot know that a Flow it read did not change before it was removed.
 
 ## Review (solo, before the code)
@@ -204,6 +223,33 @@ Each with its tests first, and reviewed:
 Clients are told of it (`flow_archive` in the handshake) since step 3. Older nodes do not know the commands, so in a group that is being upgraded a client may get an error from one.
 
 ## Checked
+
+**Step 6**, 31 Dec 2026, against MinIO with versioning. Three Flows in one pack, a backup, an erase of one, and a restore from before it: the two others were not found. With the guide's commands, run by the
+AWS CLI before the node started, all three were read, the erase worked again, and the bucket had the one pack that the node knows. MinIO took the two rules that delete; it has no Glacier, so the
+one that moves was checked against the AWS documentation only.
+
+**Step 5**, 31 Dec 2026, macOS (Apple M4 Max). Tests first: a pack without some of its Flows, its names, the registry, the command and its rights, and the shard failed before their code; of the 20 tests of
+a node, 19 (every other Flow reads as before; a run of a time; a pack written again and again keeps its place; a cursor; one that came back, waits or runs; a store that fails at each point; a pack that is
+frozen, damaged or half deleted; one another member began; reads, a restore, the archiver and a second erase meanwhile; a group whose leader ends in the middle). The twentieth is about rights. Who has
+the next turn and when a read looks again were tested after their code.
+
+Found by those tests, each a fault of the code:
+
+- A Flow that had just finished was on its way to disk when it was erased. That image came to be the Flow, without the mark, so the Flow was archived again.
+- Who began to wait for a turn between two others was forgotten.
+- A member that did not lead said that a Flow is nowhere while its pack was written again: it looked once more without asking the leader first.
+
+Found by reading it again: when the time was over just as it saw that a pack's index is deleted, the pack was left out, and the answer was that all is done. The test for it failed first.
+
+By hand, a release build with 16 shards beside a real MinIO in a container, 200,000 Flows of 3 KB in 11 packs, on a machine that was very busy with other work:
+
+| | |
+|---|---|
+| 30 erases one after the other, one pack of 11 MB each | median 0.8 s, longest 1.1 s |
+| 32,500 reads by four clients meanwhile | each found what is there; median 1.6 ms, 99% within 29 ms (1.9 and 14 ms before) |
+| Creates by another client, before and meanwhile | median 27 and 23 ms |
+| 100 other Flows, compared with what was told before | the same; 11 packs, and 30 Flows fewer |
+| The node killed ten times in the middle of an erase | none of the ten was told as erased while a pack was left half written; all others are there |
 
 **Step 4**, 31 Dec 2026, macOS (Apple M4 Max). Tests first, each failing before its code: the command in both forms and its rights (4), its record and the field of the Flow (5), the shard (6: as it was on
 the leader, on a member that reads the log and on one that gets a snapshot; its values and whose they are; what is refused) and a node with a store in memory (10: over a snapshot and a start, no

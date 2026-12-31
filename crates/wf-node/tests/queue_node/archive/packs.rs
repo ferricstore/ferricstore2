@@ -3,7 +3,7 @@
 //! nothing.
 
 pub(super) mod failing;
-mod group;
+pub(super) mod group;
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -95,7 +95,9 @@ impl Job<'_> {
         };
         let from = about.from_pack.as_ref();
         if from.is_some_and(|from| {
-            from.version == about.version && self.router.packs.has(&from.pack, class)
+            // One that was erased is from a pack that is none, and in none again.
+            let there = || from.pack.is_empty() || self.router.packs.has(&from.pack, class);
+            from.version == about.version && there()
         }) {
             return Ok(Became::There);
         }

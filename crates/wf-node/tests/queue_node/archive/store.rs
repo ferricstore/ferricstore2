@@ -9,21 +9,42 @@ use wf_ports::archive::{PackStore, Part, StoreError};
 /// How it is to answer, and what it was asked.
 #[derive(Default)]
 struct Told {
-    /// Every call fails.
-    down: bool,
+    fails: Fails,
     /// A write of a name that ends so waits.
     held: Option<&'static str>,
     /// How many writes waited.
     waited: usize,
     /// Every read waits.
     reads_held: bool,
+    /// The next read waits, or one does.
+    next: Next,
     /// How many reads wait.
     reading: usize,
     /// What a name that has this in it needs before it is read.
-    frozen: Option<&'static str>,
+    frozen: Option<String>,
     /// How many objects were asked for.
     asked: usize,
     closed: bool,
+}
+
+/// Which calls fail.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Fails {
+    #[default]
+    None,
+    Deletes,
+    All,
+}
+
+/// How the next read stands.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Next {
+    #[default]
+    Free,
+    /// Whoever comes next waits.
+    Waits,
+    /// One waits.
+    Held,
 }
 
 type Objects = BTreeMap<String, Vec<u8>>;
@@ -59,7 +80,12 @@ impl Store {
 
     /// Whether every call fails from now on.
     pub(super) fn fail(&self, down: bool) {
-        self.told().down = down;
+        self.told().fails = if down { Fails::All } else { Fails::None };
+    }
+
+    /// Whether every delete fails from now on.
+    pub(super) fn keep(&self, kept: bool) {
+        self.told().fails = if kept { Fails::Deletes } else { Fails::None };
     }
 
     /// Makes writes of names that end with `end` wait; none of them for `None`.
@@ -87,6 +113,12 @@ impl Store {
         self.changed.notify_all();
     }
 
+    /// Makes the next read wait and no other, or lets the one that waits go on.
+    pub(super) fn hold_next(&self, hold: bool) {
+        self.told().next = if hold { Next::Waits } else { Next::Free };
+        self.changed.notify_all();
+    }
+
     /// Waits until `count` reads wait; whether they do within 20 seconds.
     pub(super) fn reads(&self, count: usize) -> bool {
         let told = self.told();
@@ -100,8 +132,8 @@ impl Store {
     }
 
     /// Whether objects with `part` in their name have to be thawed.
-    pub(super) fn freeze(&self, part: Option<&'static str>) {
-        self.told().frozen = part;
+    pub(super) fn freeze(&self, part: Option<&str>) {
+        self.told().frozen = part.map(str::to_owned);
     }
 
     /// How many objects were asked for so far.
@@ -151,7 +183,7 @@ impl PackStore for Store {
                 .wait_while(told, |told| holds(told))
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        if told.down || told.closed {
+        if told.fails == Fails::All || told.closed {
             return Err(down());
         }
         self.objects().insert(name.to_owned(), bytes);
@@ -162,20 +194,30 @@ impl PackStore for Store {
         let mut told = self.told();
         told.asked = told.asked.saturating_add(parts.len());
         told.reading = told.reading.saturating_add(1);
+        let next = told.next == Next::Waits;
+        if next {
+            told.next = Next::Held;
+        }
         self.changed.notify_all();
         let mut told = self
             .changed
-            .wait_while(told, |told| told.reads_held && !told.closed)
+            .wait_while(told, |told| {
+                (told.reads_held || next && told.next == Next::Held) && !told.closed
+            })
             .unwrap_or_else(PoisonError::into_inner);
         told.reading = told.reading.saturating_sub(1);
         let objects = self.objects();
         parts
             .iter()
             .map(|part| {
-                if told.down || told.closed {
+                if told.fails == Fails::All || told.closed {
                     return Err(down());
                 }
-                if told.frozen.is_some_and(|frozen| part.name.contains(frozen)) {
+                if told
+                    .frozen
+                    .as_ref()
+                    .is_some_and(|frozen| part.name.contains(frozen))
+                {
                     return Err(StoreError::Frozen);
                 }
                 let object = objects.get(&part.name).ok_or(StoreError::Missing)?;
@@ -192,7 +234,7 @@ impl PackStore for Store {
 
     fn delete(&self, name: &str) -> Result<(), StoreError> {
         let told = self.told();
-        if told.down || told.closed {
+        if told.fails != Fails::None || told.closed {
             return Err(down());
         }
         self.objects().remove(name);

@@ -7,7 +7,6 @@ mod encoded;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use wf_application::commands::flow::archive::Command;
 use wf_application::commands::flow::query;
 use wf_application::commands::flow::{FlowCommand, Term};
 use wf_application::commands::queue::Reply;
@@ -26,7 +25,7 @@ use super::{archive, flow, governance, info, policy};
 /// wakeups into `wakes` (and batching single-shard reads into `buckets`) when
 /// participating in a pipelined batch.
 pub(super) fn read(
-    router: &Router,
+    router: &Arc<Router>,
     command: FlowCommand,
     reply: Reply<Term>,
     wakes: Option<&mut WakeMask>,
@@ -45,17 +44,11 @@ pub(super) fn read(
             }
             policy::get(router, get, reply);
         }
-        FlowCommand::Archive(Command::Get(get)) => {
+        FlowCommand::Archive(command) => {
             if let (Some(buckets), Some(wakes)) = (buckets, wakes) {
                 buckets.flush(router, wakes);
             }
-            archive::get(router, *get, reply);
-        }
-        FlowCommand::Archive(Command::List(list)) => {
-            if let (Some(buckets), Some(wakes)) = (buckets, wakes) {
-                buckets.flush(router, wakes);
-            }
-            archive::list(router, *list, reply);
+            archive::run(router, command, reply);
         }
         FlowCommand::Info(read) => {
             if let (Some(buckets), Some(wakes)) = (buckets, wakes) {

@@ -103,9 +103,18 @@ impl Search<'_> {
         &self,
         wanted: &Wanted<'_>,
     ) -> Result<(Option<Held>, Unreadable), ServiceError> {
-        let packs = self
-            .packs
-            .stored(|_, pack| wanted.finished.meets(pack.finished_ms));
+        let packs = || {
+            self.packs
+                .stored(|_, pack| wanted.finished.meets(pack.finished_ms))
+        };
+        self.current(packs, |packs| self.find_in(wanted, packs))
+    }
+
+    fn find_in(
+        &self,
+        wanted: &Wanted<'_>,
+        packs: &[Named],
+    ) -> Result<(Option<Held>, Unreadable), ServiceError> {
         let mut unreadable = Unreadable::new();
         for some in packs.chunks(AT_ONCE) {
             if self.began.elapsed() >= LONGEST {
@@ -196,6 +205,7 @@ impl Search<'_> {
             Err(StoreError::Missing) => {
                 // Most likely its index is gone too.
                 self.archive.cache().forget(&pack.0);
+                self.missed.set(true);
                 return Ok(None);
             }
             Err(why) => return Err(unread(&object, why)),

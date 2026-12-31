@@ -17,7 +17,7 @@ use wf_types::version::{Fence, TimestampMillis};
 use super::super::super::image::{self, Restored};
 use super::super::super::inbox::ShardInbox;
 use super::super::cold::answer::{self, Answer};
-use super::super::cold::settle;
+use super::super::cold::seen;
 use super::super::flow_key;
 use super::tests::suite::{shard, stub_image};
 use super::{Exported, Part, ShardState};
@@ -174,15 +174,18 @@ fn install_releases_cold_holds_once_on_commit_and_abort_and_preserves_flags()
     live.cold_store().hold(11, 1);
     let (tx, rx) = mpsc::channel();
     drop(rx);
-    let ack = settle::Ack {
+    let ack = seen::Ack {
         key: flow_key(Partition::Auto(0), b"k".to_vec()),
-        version: 1,
+        seen: seen::Seen {
+            version: 1,
+            removal: 100,
+            from_pack: None,
+        },
         location: Location {
             file: 11,
             offset: 0,
             length: 10,
         },
-        removal: 100,
     };
     let held = answer::HeldAnswer::new(Arc::clone(&live.cold.store), Answer::Cold(vec![ack]), 10);
     answer::deliver_answer(&tx, None, held);
@@ -194,15 +197,18 @@ fn install_releases_cold_holds_once_on_commit_and_abort_and_preserves_flags()
 fn buffered_held_answer_releases_cold_holds_when_receiver_drops_unread()
 -> Result<(), Box<dyn std::error::Error>> {
     let live = shard()?;
-    let make_ack = |file: u64| settle::Ack {
+    let make_ack = |file: u64| seen::Ack {
         key: flow_key(Partition::Auto(0), b"k".to_vec()),
-        version: 1,
+        seen: seen::Seen {
+            version: 1,
+            removal: 100,
+            from_pack: None,
+        },
         location: Location {
             file,
             offset: 0,
             length: 10,
         },
-        removal: 100,
     };
 
     // Sending into a live channel whose receiver then drops unread releases holds.

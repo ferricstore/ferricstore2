@@ -4,7 +4,7 @@
 mod values;
 
 #[cfg(test)]
-pub(super) mod suite {
+pub(in super::super) mod suite {
     use wf_application::commands::flow::record::FromPack;
     use wf_application::commands::flow::{Term, keys};
     use wf_application::commands::queue::ServiceError;
@@ -20,7 +20,11 @@ pub(super) mod suite {
     const PACK: &[u8] = b"01a2c9ff-03c6-7d45-8cef-054731c16be8";
 
     /// Makes Flow `id` of partition `p`, with `more`, and finishes it at 1,000.
-    pub(super) fn finish(state: &mut ShardState, id: &str, more: &[(&str, Term)]) -> TestResult {
+    pub(in super::super::super) fn finish(
+        state: &mut ShardState,
+        id: &str,
+        more: &[(&str, Term)],
+    ) -> TestResult {
         let mut start = vec![
             ("id", Term::text(id)),
             ("type", Term::text("order")),
@@ -51,7 +55,7 @@ pub(super) mod suite {
     }
 
     /// What a pack has of Flow `id`.
-    pub(super) fn packed(state: &mut ShardState, id: &str) -> TestResult<Vec<u8>> {
+    pub(in super::super::super) fn packed(state: &mut ShardState, id: &str) -> TestResult<Vec<u8>> {
         let (_, image) = image(state, id)?;
         let about = about(&image).ok_or("no Flow")?;
         let held = state.held.refs(&flow_key(part(), id.into())).to_vec();
@@ -64,7 +68,7 @@ pub(super) mod suite {
     }
 
     /// Brings Flow `a` of `body` back at 9,000.
-    pub(super) fn restore(
+    pub(in super::super::super) fn restore(
         state: &mut ShardState,
         body: &[u8],
         retention_ttl_ms: Option<u64>,
@@ -86,7 +90,7 @@ pub(super) mod suite {
     }
 
     /// All that a client can ask of Flow `a`.
-    pub(super) fn told(state: &mut ShardState) -> TestResult<[Term; 2]> {
+    pub(in super::super::super) fn told(state: &mut ShardState) -> TestResult<[Term; 2]> {
         let of = [("id", Term::text("a")), ("partition_key", Term::text("p"))];
         let mut whole = of.to_vec();
         whole.extend([("payload", Term::Bool(true)), ("values", Term::Bool(true))]);

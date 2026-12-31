@@ -353,3 +353,9 @@ pub(super) const ARCHIVE_RESTORE: Spec = &[
     ("RETENTION_TTL", "retention_ttl_ms", Positive),
     ("RETENTION_TTL_MS", "retention_ttl_ms", Positive),
 ];
+
+pub(super) const ARCHIVE_ERASE: Spec = &[
+    ("PARTITION", "partition_key", Partition),
+    ("FROM", "from_ms", NonNegative),
+    ("TO", "to_ms", NonNegative),
+];

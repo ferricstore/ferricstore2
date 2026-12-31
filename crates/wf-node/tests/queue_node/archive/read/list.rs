@@ -13,7 +13,7 @@ use super::{
 };
 
 /// The ids an answer has, in its order.
-pub(super) fn ids(list: &Term) -> TestResult<Vec<String>> {
+pub(in super::super) fn ids(list: &Term) -> TestResult<Vec<String>> {
     let Term::List(flows) = field(list, "flows") else {
         return Err(format!("no list: {list:?}").into());
     };
@@ -24,7 +24,7 @@ pub(super) fn ids(list: &Term) -> TestResult<Vec<String>> {
     ids.collect()
 }
 
-pub(super) fn list(node: &QueueNode, more: &[(&str, Term)]) -> TestResult<Term> {
+pub(in super::super) fn list(node: &QueueNode, more: &[(&str, Term)]) -> TestResult<Term> {
     let mut options = vec![("type", text("t"))];
     options.extend_from_slice(more);
     options.dedup_by(|later, first| {
@@ -55,7 +55,7 @@ fn cancelled(node: &QueueNode, id: &str) -> TestResult {
 /// Three packs: `a`, `b` and one of another type in the first; `c`, `d` of
 /// partition `q` and `e`, which was cancelled, in the second; `f` in the third.
 /// None waits for the next.
-pub(super) fn three(name: &str, store: &Arc<Store>) -> TestResult<(PathBuf, QueueNode)> {
+pub(in super::super) fn three(name: &str, store: &Arc<Store>) -> TestResult<(PathBuf, QueueNode)> {
     let path = directory(name)?;
     let retention = [("retention_ttl_ms", Term::Int(1))];
     let mut before = 0;

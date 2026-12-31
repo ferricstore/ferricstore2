@@ -77,7 +77,9 @@ impl Request {
     pub(crate) fn changes(&self) -> bool {
         match self {
             Self::Peek { .. } => false,
-            Self::Archive(op) => matches!(op, ArchiveOp::Restore { .. }),
+            Self::Archive(op) => {
+                matches!(op, ArchiveOp::Restore { .. } | ArchiveOp::Erase { .. })
+            }
             _ => !self.internal() && !self.reads_only(),
         }
     }

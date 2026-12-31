@@ -61,6 +61,24 @@ mod suite {
         }
     }
 
+    /// The pack `name` written again, as the one before it in order.
+    const A2: &str = "0192e1a0-1234-7fff-bfff-fffffffffff0";
+
+    fn replace(old: &str, by: Option<&str>) -> PackChange {
+        PackChange::Replace {
+            old: old.to_owned(),
+            by: by.map(|name| {
+                (
+                    name.to_owned(),
+                    Stored {
+                        flows: 2,
+                        ..stored()
+                    },
+                )
+            }),
+        }
+    }
+
     fn forget(name: &str) -> PackChange {
         PackChange::Forget {
             name: name.to_owned(),
@@ -178,6 +196,68 @@ mod suite {
             says(state.change_pack(forget(A))),
             format!("ERR the archive has no pack {A} that was given up")
         );
+        assert_eq!(seen.totals().get("audit").map(|audit| audit.packs), Some(1));
+        Ok(())
+    }
+
+    /// A pack is written again without a Flow (decision 16): one record says
+    /// that the new one is there and the old one is not.
+    #[test]
+    fn a_pack_is_replaced_by_another_in_one_record() -> TestResult {
+        let (mut leader, seen) = member()?;
+        let (mut other, followed) = member()?;
+        for change in [begin(A), store(A), begin(B), store(B), begin(A2)] {
+            let (reply, logged) = leader.change_pack(change);
+            reply?;
+            other.apply(&logged.ok_or("not logged")?)?;
+        }
+        let (reply, logged) = leader.change_pack(replace(A, Some(A2)));
+        reply?;
+        other.apply(&logged.ok_or("not logged")?)?;
+        for packs in [&seen, &followed] {
+            let names = packs.stored(|_, _| true).into_iter();
+            assert_eq!(names.map(|(name, _)| name).collect::<Vec<_>>(), [B, A2]);
+            let left = packs.begun();
+            let left: Vec<_> = left
+                .iter()
+                .map(|(name, pack)| (name.as_str(), pack.given_up))
+                .collect();
+            assert_eq!(left, [(A, true)]);
+            let audit = packs.totals().get("audit").copied().ok_or("no class")?;
+            assert_eq!((audit.packs, audit.begun, audit.flows), (2, 1, 5));
+        }
+        // What is left of the old one goes as of any that is given up.
+        leader.change_pack(forget(A)).0?;
+        assert_eq!(seen.begun(), []);
+        // One that had nothing else has no other in its place.
+        leader.change_pack(replace(B, None)).0?;
+        assert_eq!(seen.stored(|_, _| true).len(), 1);
+        assert_eq!(seen.begun().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_pack_is_replaced_only_by_one_that_was_begun() -> TestResult {
+        let (mut state, seen) = member()?;
+        for change in [begin(A), begin(A2)] {
+            state.change_pack(change).0?;
+        }
+        let no = |name: &str, stands: &str| {
+            format!("ERR the archive has no pack {name} that was {stands}")
+        };
+        assert_eq!(
+            says(state.change_pack(replace(A, Some(A2)))),
+            no(A, "stored")
+        );
+        assert_eq!(says(state.change_pack(replace(A, None))), no(A, "stored"));
+        state.change_pack(store(A)).0?;
+        // Another leader gave it up meanwhile.
+        state.change_pack(give_up(A2)).0?;
+        assert_eq!(
+            says(state.change_pack(replace(A, Some(A2)))),
+            no(A2, "begun")
+        );
+        assert_eq!(says(state.change_pack(replace(A, Some(B)))), no(B, "begun"));
         assert_eq!(seen.totals().get("audit").map(|audit| audit.packs), Some(1));
         Ok(())
     }

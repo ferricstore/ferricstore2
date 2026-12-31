@@ -15,12 +15,11 @@ use crate::composition::router::Router;
 use crate::composition::schedule::wall_ms;
 use crate::composition::snapshot::Backoff;
 use crate::supervision::shard::ArchiveOp;
-use crate::supervision::shard::state::PackChange;
 use crate::supervision::shard::state::archive::Waiting as OnShard;
 use crate::supervision::{self, snapshots};
 
 use super::job::{Ended, Job, PACK_BYTES, PACK_FLOWS};
-use super::{Archive, Reminder, Standing, Unread, names, status};
+use super::{Archive, Reminder, Standing, Unread, status};
 
 #[cfg(test)]
 mod tests;
@@ -56,7 +55,6 @@ impl Running {
             stopping: Arc::clone(archive.readers.stopping()),
             retry: RETRY.min(interval),
             backoff: Backoff::default(),
-            tried: Vec::new(),
             ended: BTreeMap::new(),
             unknown: Reminder::default(),
         };
@@ -91,8 +89,6 @@ struct Archiver {
     /// The first wait after a failure.
     retry: Duration,
     backoff: Backoff,
-    /// The packs it began itself that may not be stored.
-    tried: Vec<String>,
     /// When it last had packed all that waited for a class.
     ended: BTreeMap<String, Instant>,
     /// Of Flows that wait for a class the node does not have.
@@ -182,7 +178,6 @@ impl Archiver {
     /// There is nothing to do here: another member leads, or no type has a
     /// class.
     fn rest(&mut self) {
-        self.tried.clear();
         self.ended.clear();
         self.backoff.succeeded();
         let mut standing = self.archive.standing();
@@ -193,6 +188,7 @@ impl Archiver {
     /// one.
     fn step(&mut self, router: &Router) -> Result<bool, Ended> {
         let archive = Arc::clone(&self.archive);
+        let mut turn = archive.turns.archiver();
         let stopping = Arc::clone(&self.stopping);
         let job = Job {
             router,
@@ -208,7 +204,7 @@ impl Archiver {
         archive.standing().look(&classes);
         // Shard 0 answered after every change of a pack it was asked for, so
         // one that shows as begun now was not stored.
-        self.delete_left(&job)?;
+        job.delete_left(&mut turn.tried)?;
         let max_wait = archive.config.max_wait;
         for (class, waiting) in classes {
             if !archive.has(class.as_bytes()) {
@@ -221,7 +217,7 @@ impl Archiver {
                 continue;
             }
             let began = Instant::now();
-            let (unread, full) = job.run(&class, &order(&shards, &class), &mut self.tried)?;
+            let (unread, full) = job.run(&class, &order(&shards, &class), &mut turn.tried)?;
             self.note(&class, unread, full);
             if full {
                 self.ended.remove(&class);
@@ -261,30 +257,5 @@ impl Archiver {
                 waiting.flows
             );
         }
-    }
-
-    /// Deletes what there is of the packs that were begun and will not be
-    /// stored: its own, and those that another member began too long ago. The
-    /// log says first that they are given up, so that whoever began one and is
-    /// still at it cannot store it any more.
-    fn delete_left(&mut self, job: &Job<'_>) -> Result<(), Ended> {
-        let config = &self.archive.config;
-        for (name, pack) in job.router.packs.begun() {
-            let since = wall_ms().saturating_sub(pack.begun_at_ms);
-            let old = Duration::from_millis(since) >= config.abandoned_after;
-            if !old && !self.tried.contains(&name) {
-                continue;
-            }
-            if !pack.given_up {
-                job.change(PackChange::GiveUp { name: name.clone() })?;
-            }
-            for object in names::of(&config.prefix, &pack.class, &name) {
-                job.going()?;
-                job.stored(config.store.delete(&object))?;
-            }
-            job.change(PackChange::Forget { name })?;
-        }
-        self.tried.clear();
-        Ok(())
     }
 }

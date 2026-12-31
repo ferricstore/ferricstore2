@@ -2,27 +2,36 @@
 
 use ring::rand::{SecureRandom, SystemRandom};
 
-/// One of the time `ms`, with these random bits.
-fn version_7(ms: u64, random: [u8; 10]) -> String {
-    let [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9] = random.map(u64::from);
-    let time = ms & 0xffff_ffff_ffff;
-    let high = (r0 << 8 | r1) & 0x0fff;
-    let variant = (r2 << 8 | r3) & 0x3fff | 0x8000;
-    let low = [r4, r5, r6, r7, r8, r9]
-        .into_iter()
-        .fold(0_u64, |low, byte| low << 8 | byte);
-    format!(
-        "{:08x}-{:04x}-7{high:03x}-{variant:04x}-{low:012x}",
-        time >> 16,
-        time & 0xffff
-    )
+/// How many random bits one has: those before the variant and those after it.
+const HIGH: u32 = 12;
+const LOW: u32 = 62;
+
+/// One of the time `ms`, with the last 74 of these bits as its random ones.
+fn of(ms: u64, random: u128) -> String {
+    let high = random >> LOW & ((1 << HIGH) - 1);
+    let low = random & ((1 << LOW) - 1);
+    let time = u128::from(ms & 0xffff_ffff_ffff);
+    let all = time << 80 | 7 << 76 | high << 64 | 2 << LOW | low;
+    let all = format!("{all:032x}");
+    let mut text = String::with_capacity(36);
+    for (at, digit) in all.char_indices() {
+        if matches!(at, 8 | 12 | 16 | 20) {
+            text.push('-');
+        }
+        text.push(digit);
+    }
+    text
+}
+
+fn random<const N: usize>() -> Option<[u8; N]> {
+    let mut random = [0; N];
+    SystemRandom::new().fill(&mut random).ok()?;
+    Some(random)
 }
 
 /// A new one of the time `ms`; `None` when the system gives no random bytes.
 pub(super) fn new(ms: u64) -> Option<String> {
-    let mut random = [0; 10];
-    SystemRandom::new().fill(&mut random).ok()?;
-    Some(version_7(ms, random))
+    random().map(|random| of(ms, u128::from_be_bytes(random)))
 }
 
 /// The time of one, in milliseconds since 1970; `None` for what is none.
@@ -41,9 +50,60 @@ pub(super) fn after(now: u64, last: Option<&str>) -> u64 {
     last.map_or(now, |last| now.max(last.saturating_add(1)))
 }
 
+/// One just before `uuid`, of the same time, so that no other is between them;
+/// `None` when there is none, or the system gives no random bytes.
+pub(super) fn before(uuid: &str) -> Option<String> {
+    let digits: String = uuid.split('-').collect();
+    let all = u128::from_str_radix(&digits, 16).ok()?;
+    let high = all >> 64 & ((1 << HIGH) - 1);
+    let bits = high << LOW | all & ((1 << LOW) - 1);
+    // Far enough that no two are likely to be the same, and near enough that
+    // there is room for thousands of millions of them.
+    let step = u64::from_be_bytes(random()?) >> 24;
+    let bits = bits
+        .checked_sub(u128::from(step))
+        .and_then(|bits| bits.checked_sub(1))
+        .or_else(|| bits.checked_sub(1))?;
+    Some(of(time_of(uuid)?, bits))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{after, new, time_of, version_7};
+    use super::{after, before, new, of, time_of};
+
+    /// A pack that is written again many times: each new name is before the one
+    /// it had, and after that of any earlier pack.
+    #[test]
+    fn one_comes_just_before_another_of_its_time() -> Result<(), &'static str> {
+        let first = new(1_798_675_200_123).ok_or("no random bytes")?;
+        let mut last = first.clone();
+        for _ in 0..1_000 {
+            let next = before(&last).ok_or("none before it")?;
+            assert!(next < last, "{next} {last}");
+            assert_eq!((time_of(&next), next.len()), (time_of(&first), 36));
+            assert_eq!(next.get(14..15), Some("7"));
+            assert!(next.get(19..20).is_some_and(|at| "89ab".contains(at)));
+            last = next;
+        }
+        // Whoever fails half way takes another name than the one after.
+        assert_ne!(before(&first), before(&first));
+        assert!(of(1_798_675_200_122, u128::MAX) < last);
+        Ok(())
+    }
+
+    #[test]
+    fn the_first_of_a_time_has_none_before_it() {
+        let second = "0192e1a0-1234-7000-8000-000000000001";
+        let first = "0192e1a0-1234-7000-8000-000000000000";
+        assert_eq!(before(second).as_deref(), Some(first));
+        for none in [first, "", "0192e1a0-1234", "x"] {
+            assert_eq!(before(none), None, "{none}");
+        }
+        // The bits that say what it is are not borrowed from.
+        let borrows = "0192e1a0-1234-7001-8000-000000000000";
+        let before = before(borrows);
+        assert!(before.is_some_and(|before| before.starts_with("0192e1a0-1234-7000-bfff-f")));
+    }
 
     #[test]
     fn a_clock_that_goes_back_makes_no_id_that_comes_before_the_last() {
@@ -58,13 +118,10 @@ mod tests {
     #[test]
     fn an_id_is_a_version_7_uuid_of_its_time() {
         assert_eq!(
-            version_7(0x0192_e1a0_1234, [0xff; 10]),
+            of(0x0192_e1a0_1234, u128::MAX),
             "0192e1a0-1234-7fff-bfff-ffffffffffff"
         );
-        assert_eq!(
-            version_7(1, [0; 10]),
-            "00000000-0001-7000-8000-000000000000"
-        );
+        assert_eq!(of(1, 0), "00000000-0001-7000-8000-000000000000");
     }
 
     #[test]

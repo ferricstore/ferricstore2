@@ -118,7 +118,7 @@ fn of(packs: &Packs, archive: Option<&Archive>, waiting: BTreeMap<String, Waitin
 }
 
 /// Answers `FLOW.ARCHIVE.STATUS` once every shard told what waits there.
-pub(in crate::composition) fn status(router: &Router, reply: Reply<Term>) {
+pub(super) fn status(router: &Router, reply: Reply<Term>) {
     let shards = router.shards.len();
     let packs = Arc::clone(&router.packs);
     let archive = router.archive.get().cloned();

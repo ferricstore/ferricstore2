@@ -8,7 +8,7 @@ use super::super::super::inbox::ShardInbox;
 use super::super::kept::Moved;
 use super::super::placed::Moving;
 use super::Cold;
-use super::settle::Ack;
+use super::seen::Ack;
 
 /// What the cold writer answers a shard: finished Flows' images, or kept
 /// versions (ADR-016 phase D), now durable.

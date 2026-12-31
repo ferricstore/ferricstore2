@@ -14,7 +14,7 @@ use wf_storage::cold::Location;
 
 use super::super::super::super::command::Logged;
 use super::super::super::cold::answer::{self, Answer};
-use super::super::super::cold::settle;
+use super::super::super::cold::seen;
 use super::super::super::{Map, ShardState, flow_key};
 use super::super::shrink_map;
 use super::{RETENTION_MS, SETTLE, TestResult, burst, expire, shard};
@@ -293,19 +293,21 @@ fn overflowed_cold_location_warns_once_per_file() -> TestResult {
     let mut shard = shard(RETENTION_MS)?;
     let warns = Arc::new(AtomicUsize::new(0));
     let subscriber = tracing_subscriber::registry().with(WarnCounter(Arc::clone(&warns)));
-    let overflow = u64::from(u32::MAX) + 1;
-    let part = Partition::Named(b"ov".to_vec());
+    let (overflow, part) = (u64::from(u32::MAX) + 1, Partition::Named(b"ov".to_vec()));
     super::finish(&mut shard, &part, "hot-1")?;
-    let acks: Vec<settle::Ack> = (0..4_u64)
-        .map(|seq| settle::Ack {
+    let acks: Vec<seen::Ack> = (0..4_u64)
+        .map(|seq| seen::Ack {
             key: flow_key(part.clone(), b"hot-1".to_vec()),
-            version: 3,
+            seen: seen::Seen {
+                version: 3,
+                removal: 100,
+                from_pack: None,
+            },
             location: Location {
                 file: 9,
                 offset: overflow + seq * 32,
                 length: 16,
             },
-            removal: 100,
         })
         .collect();
     tracing::subscriber::with_default(subscriber, || {
@@ -358,8 +360,7 @@ fn overdue_checks_live_hot_flows_and_ignores_terminal_flows() -> TestResult {
                 (b"max_active_ms".to_vec(), Term::int(100)),
             ]),
         )?;
-        let (reply, _) = shard.execute(10, cmd, part.clone());
-        let _ = reply?;
+        shard.execute(10, cmd, part.clone()).0?;
     }
     let live_key = flow_key(part.clone(), b"live".to_vec());
     let done_key = flow_key(part.clone(), b"done".to_vec());

@@ -16,14 +16,14 @@ use super::super::{Store, TestResult, archive, directory, finish, policy, text};
 use super::{ids, packed, until_packed};
 
 /// A group whose members each have the bucket by a client of their own.
-struct Group {
-    bucket: Arc<Store>,
-    clients: BTreeMap<u64, Arc<Store>>,
-    nodes: BTreeMap<u64, QueueNode>,
+pub(in super::super) struct Group {
+    pub(in super::super) bucket: Arc<Store>,
+    pub(in super::super) clients: BTreeMap<u64, Arc<Store>>,
+    pub(in super::super) nodes: BTreeMap<u64, QueueNode>,
 }
 
 impl Group {
-    fn new(name: &str) -> TestResult<Self> {
+    pub(in super::super) fn new(name: &str) -> TestResult<Self> {
         let path = directory(name)?;
         let peers = peers()?;
         let bucket = Arc::new(Store::default());
@@ -54,7 +54,7 @@ impl Group {
         Ok(group)
     }
 
-    fn leader(&self, probe: &str) -> TestResult<(u64, &QueueNode, &Store)> {
+    pub(in super::super) fn leader(&self, probe: &str) -> TestResult<(u64, &QueueNode, &Store)> {
         let id = serving(&self.nodes, probe)?;
         let node = self.nodes.get(&id).ok_or("no leader")?;
         Ok((id, node, self.clients.get(&id).ok_or("no client")?))

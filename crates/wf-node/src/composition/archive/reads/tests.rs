@@ -1,5 +1,6 @@
 //! Searches over more packs than are read at once.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -9,13 +10,16 @@ use wf_application::commands::flow::archive::Command;
 use wf_application::commands::flow::archive::pack::Pack;
 use wf_application::commands::flow::archive::read::{Get, List};
 use wf_application::commands::flow::{FlowCommand, parse};
+use wf_application::commands::queue::ServiceError;
 use wf_archive::pack::{About, Flow, Packer};
 use wf_ports::archive::{PackStore, Part, StoreError};
 
 use crate::composition::archive::cache::Cache;
 use crate::composition::archive::readers::Readers;
+use crate::composition::archive::turns::Turns;
 use crate::composition::archive::{Archive, ArchiveConfig, job, names};
 use crate::supervision::packs::Packs;
+use crate::supervision::shard::Done;
 
 use super::Search;
 
@@ -30,6 +34,8 @@ struct Store {
     slow: Duration,
     /// It says nothing about a name that ends so.
     silent: Option<&'static str>,
+    /// What has this in its name is not there.
+    lost: Option<String>,
 }
 
 impl PackStore for Store {
@@ -43,6 +49,10 @@ impl PackStore for Store {
         std::thread::sleep(self.slow);
         let silent = |part: &&Part| self.silent.is_some_and(|end| part.name.ends_with(end));
         let read = parts.iter().filter(|part| !silent(part)).map(|part| {
+            let lost = self.lost.as_ref();
+            if lost.is_some_and(|lost| part.name.contains(lost)) {
+                return Err(StoreError::Missing);
+            }
             let object = self.objects.get(&part.name).ok_or(StoreError::Missing)?;
             let range = part.range.clone().unwrap_or(0..u64::MAX);
             let from = usize::try_from(range.start).unwrap_or(usize::MAX);
@@ -116,8 +126,21 @@ fn archive_in(
         standing: Mutex::default(),
         readers,
         cache: Mutex::new(Cache::default()),
+        turns: Turns::default(),
     };
     Ok((archive, packs, store))
+}
+
+/// A search in `packs` that is as long at work as `began` says.
+fn search<'a>(archive: &'a Archive, packs: &'a Packs, began: Instant) -> Search<'a> {
+    Search {
+        archive,
+        packs,
+        shown: &|done| done(Ok(0)),
+        asked: began,
+        began,
+        missed: Cell::new(false),
+    }
 }
 
 fn options(options: &[(&str, Term)]) -> Term {
@@ -168,11 +191,7 @@ fn told(list: &Term) -> (Vec<i64>, Term) {
 #[test]
 fn a_flow_is_looked_for_in_every_pack_64_at_a_time() -> Checked {
     let (archive, packs, store) = archive(150)?;
-    let search = Search {
-        archive: &archive,
-        packs: &packs,
-        began: Instant::now(),
-    };
+    let search = search(&archive, &packs, Instant::now());
     let found = search.get(&get("3")?, 0);
     let [data, _] = names::of("", "audit", &name(3));
     let said = format!(
@@ -196,11 +215,7 @@ fn a_flow_is_looked_for_in_every_pack_64_at_a_time() -> Checked {
 fn a_search_that_takes_too_long_says_how_to_make_it_shorter() -> Checked {
     let (archive, packs, store) = archive(3)?;
     let long_ago = Instant::now().checked_sub(Duration::from_secs(20));
-    let search = Search {
-        archive: &archive,
-        packs: &packs,
-        began: long_ago.ok_or("the clock began later")?,
-    };
+    let search = search(&archive, &packs, long_ago.ok_or("the clock began later")?);
     let said = search.get(&get("3")?, 0).map_err(|error| error.to_string());
     let expected = "ERR the Flow was not found in 20 seconds, and there are more packs: a time it \
                     finished after or before makes the search shorter";
@@ -217,11 +232,7 @@ fn a_list_looks_into_64_packs_and_goes_on_from_there() -> Checked {
     let (archive, packs, _) = archive(150)?;
     let (mut all, mut counts, mut cursor) = (Vec::new(), Vec::new(), Term::Nil);
     loop {
-        let search = Search {
-            archive: &archive,
-            packs: &packs,
-            began: Instant::now(),
-        };
+        let search = search(&archive, &packs, Instant::now());
         let (times, next) = told(&search.list(&list(1_000, cursor)?)?);
         counts.push(times.len());
         all.extend(times);
@@ -241,11 +252,7 @@ fn a_list_looks_into_64_packs_and_goes_on_from_there() -> Checked {
 fn a_list_that_takes_too_long_tells_what_it_has() -> Checked {
     let (archive, packs, _) = archive(70)?;
     let long_ago = Instant::now().checked_sub(Duration::from_secs(5));
-    let search = Search {
-        archive: &archive,
-        packs: &packs,
-        began: long_ago.ok_or("the clock began later")?,
-    };
+    let search = search(&archive, &packs, long_ago.ok_or("the clock began later")?);
     let (times, cursor) = told(&search.list(&list(1_000, Term::Nil)?)?);
     assert_eq!(times.len(), 64);
     assert_eq!(cursor, Term::text(&format!("{}:0", name(5))));
@@ -261,11 +268,7 @@ fn a_search_ends_in_the_middle_of_64_packs_too() -> Checked {
     };
     let (archive, packs, store) = archive_in(slow, 3)?;
     let almost = Instant::now().checked_sub(Duration::from_millis(19_500));
-    let search = Search {
-        archive: &archive,
-        packs: &packs,
-        began: almost.ok_or("the clock began later")?,
-    };
+    let search = search(&archive, &packs, almost.ok_or("the clock began later")?);
     let said = search.get(&get("0")?, 0).map_err(|error| error.to_string());
     let said = said.err().unwrap_or_default();
     assert!(
@@ -285,11 +288,7 @@ fn a_store_that_says_nothing_of_a_flow_failed() -> Checked {
         ..Store::default()
     };
     let (archive, packs, _) = archive_in(silent, 1)?;
-    let search = Search {
-        archive: &archive,
-        packs: &packs,
-        began: Instant::now(),
-    };
+    let search = search(&archive, &packs, Instant::now());
     let said = search.get(&get("0")?, 0).map_err(|error| error.to_string());
     let expected = "ERR the archive cannot be read now: the store did not answer";
     assert_eq!(said, Err(expected.to_owned()));
@@ -307,11 +306,7 @@ fn a_list_that_is_full_reads_no_more() -> Checked {
         stored.index_bytes = u64::MAX;
         packs.show(name.as_bytes(), Some(&pack.encode()));
     }
-    let search = Search {
-        archive: &archive,
-        packs: &packs,
-        began: Instant::now(),
-    };
+    let search = search(&archive, &packs, Instant::now());
     let (times, cursor) = told(&search.list(&list(2, Term::Nil)?)?);
     assert_eq!(times, [2, 1]);
     assert_eq!(cursor, Term::text(&format!("{}:0", name(0))));
@@ -321,5 +316,69 @@ fn a_list_that_is_full_reads_no_more() -> Checked {
     // The last page has none after it.
     let (times, cursor) = told(&search.list(&list(3, Term::Nil)?)?);
     assert_eq!((times.len(), cursor), (3, Term::Nil));
+    Ok(())
+}
+
+/// What is not in the store is looked for again only when its pack was replaced
+/// since: a rule of the bucket deletes too.
+#[test]
+fn a_pack_that_is_not_there_is_looked_for_again_when_it_was_replaced() -> Checked {
+    let lost = Store {
+        lost: Some(name(1)),
+        ..Store::default()
+    };
+    let (archive, packs, _) = archive_in(lost, 3)?;
+    // The newest one takes the place of the one that is not there.
+    let later = packs.stored(|_, _| true).into_iter().next();
+    let (later, pack) = later.ok_or("no pack")?;
+    packs.show(later.as_bytes(), None);
+    let (asked, replaced) = (Cell::new(0), Cell::new(false));
+    let shown = |done: Done<u64>| {
+        asked.set(asked.get() + 1);
+        if replaced.get() {
+            packs.show(name(1).as_bytes(), None);
+            packs.show(later.as_bytes(), Some(&pack.encode()));
+        }
+        done(Ok(0));
+    };
+    let times = |began: Instant| -> Result<Vec<i64>, Box<dyn std::error::Error>> {
+        let search = Search {
+            shown: &shown,
+            ..search(&archive, &packs, began)
+        };
+        Ok(told(&search.list(&list(10, Term::Nil)?)?).0)
+    };
+    assert_eq!((times(Instant::now())?, asked.get()), (vec![0], 1));
+    // It was known before this one was asked for.
+    assert_eq!((times(Instant::now())?, asked.get()), (vec![0], 1));
+    // This one was asked for before.
+    let before = Instant::now().checked_sub(Duration::from_secs(1));
+    let before = before.ok_or("the clock began later")?;
+    assert_eq!((times(before)?, asked.get()), (vec![0], 2));
+    replaced.set(true);
+    assert_eq!((times(before)?, asked.get()), (vec![2, 0], 3));
+    Ok(())
+}
+
+/// Each time it looks another one was replaced: the client is told to come back.
+#[test]
+fn a_search_does_not_look_again_for_ever() -> Checked {
+    let lost = Store {
+        lost: Some(name(1)),
+        ..Store::default()
+    };
+    let (archive, packs, _) = archive_in(lost, 2)?;
+    let shown = |done: Done<u64>| {
+        packs.show(name(1).as_bytes(), None);
+        std::thread::sleep(Duration::from_millis(600));
+        done(Ok(0));
+    };
+    let almost = Instant::now().checked_sub(Duration::from_millis(19_500));
+    let search = Search {
+        shown: &shown,
+        ..search(&archive, &packs, almost.ok_or("the clock began later")?)
+    };
+    let said = search.list(&list(10, Term::Nil)?);
+    assert!(matches!(said, Err(ServiceError::Busy)), "{said:?}");
     Ok(())
 }

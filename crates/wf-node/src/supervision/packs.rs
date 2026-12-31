@@ -3,6 +3,7 @@
 //! followers alike.
 
 use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -24,6 +25,22 @@ fn read(name: &str, value: &[u8]) -> Option<Arc<Pack>> {
         tracing::error!("the archive's pack {name} is kept in a form this release cannot read");
     }
     pack.map(Arc::new)
+}
+
+/// What the names of a pack begin with, whatever it was called as it was written
+/// again: the time in them, which no two others share.
+fn time(name: &str) -> Option<&str> {
+    name.get(..13)
+}
+
+/// The pack of this time, under every name it has.
+fn packs_of<'a>(
+    packs: &'a BTreeMap<String, Arc<Pack>>,
+    time: &'a str,
+) -> impl Iterator<Item = &'a Arc<Pack>> {
+    let from = packs.range::<str, _>((Bound::Included(time), Bound::Unbounded));
+    let again = from.take_while(move |(name, _)| name.starts_with(time));
+    again.map(|(_, pack)| pack)
 }
 
 impl Packs {
@@ -64,16 +81,25 @@ impl Packs {
         packs.last_key_value().map(|(name, _)| name.clone())
     }
 
-    /// Whether pack `name` is stored and of `class`.
-    pub(crate) fn has(&self, name: &[u8], class: &str) -> bool {
+    /// Whether pack `name` is stored, under this name.
+    pub(crate) fn is_stored(&self, name: &str) -> bool {
         let packs = self.packs.read().unwrap_or_else(PoisonError::into_inner);
-        let pack = std::str::from_utf8(name)
-            .ok()
-            .and_then(|name| packs.get(name));
-        pack.is_some_and(|pack| pack.stored.is_some() && pack.class == class)
+        packs.get(name).is_some_and(|pack| pack.stored.is_some())
     }
 
-    /// The stored packs that are `wanted`, the newest first.
+    /// Whether pack `name` is stored and of `class`, or was written again.
+    pub(crate) fn has(&self, name: &[u8], class: &str) -> bool {
+        let packs = self.packs.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(time) = std::str::from_utf8(name).ok().and_then(time) else {
+            return false;
+        };
+        let mut again = packs_of(&packs, time);
+        again.any(|pack| pack.stored.is_some() && pack.class == class)
+    }
+
+    /// The stored packs that are `wanted`, the newest first. Of one that was
+    /// written again only what it is now is there, also when the old one is not
+    /// given up yet.
     pub(crate) fn stored(
         &self,
         wanted: impl Fn(&str, &Stored) -> bool,
@@ -83,9 +109,17 @@ impl Packs {
             let stored = pack.stored.as_ref();
             stored.is_some_and(|stored| wanted(name, stored))
         });
+        let stored = stored.map(|(name, pack)| (name.clone(), Arc::clone(pack)));
+        let mut stored: Vec<_> = stored.collect();
+        // What it is now has the name before the one it had.
+        stored.dedup_by(|next, last| {
+            let again = time(&next.0).is_some() && time(&next.0) == time(&last.0);
+            if again {
+                std::mem::swap(next, last);
+            }
+            again
+        });
         stored
-            .map(|(name, pack)| (name.clone(), Arc::clone(pack)))
-            .collect()
     }
 
     /// The packs that were begun and are not stored, the oldest first.
@@ -107,3 +141,6 @@ impl Packs {
         totals
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -24,7 +24,7 @@ use super::body::{Body, about, parts};
 use super::{Unshown, Value};
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// A Flow that is to come back.
 #[derive(Debug)]

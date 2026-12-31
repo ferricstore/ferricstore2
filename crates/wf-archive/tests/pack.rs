@@ -2,6 +2,8 @@
 
 use wf_archive::pack::{Filter, Index, PackError, Packed, Packer, Taken, flow_at, flows};
 
+mod rest;
+
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// A small xorshift: the same seeds make the same packs everywhere.

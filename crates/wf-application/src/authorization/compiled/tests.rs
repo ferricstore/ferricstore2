@@ -47,6 +47,7 @@ fn a_command_an_earlier_release_did_not_know_needs_a_permission_it_did() -> Resu
         ("FLOW.ARCHIVE.GET", "flow.get"),
         ("FLOW.ARCHIVE.LIST", "flow.query"),
         ("FLOW.ARCHIVE.RESTORE", "flow.create"),
+        ("FLOW.ARCHIVE.ERASE", "flushall"),
     ] {
         for (rules, allowed) in [
             (["-@all".to_owned(), format!("+{permission}")], true),

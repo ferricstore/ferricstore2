@@ -1,17 +1,21 @@
 //! The archive's requests to a shard (ADR-068): what waits for a pack, where
 //! those Flows are, the removal of those a stored pack has, the return of one,
-//! and, on shard 0, which packs there are and whether the node shows them.
+//! the mark on one that is erased, and, on shard 0, which packs there are and whether the node shows them.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use wf_application::commands::flow::Term;
+use wf_application::commands::flow::archive::erase::OnNode;
+use wf_application::commands::flow::archive::read::Span;
 use wf_application::commands::queue::ServiceError;
 
 use super::super::super::completer::Finish;
+use super::super::super::packs::Packs;
 use super::super::Done;
 use super::super::command::RoundLog;
 use super::super::state::archive::{Ends, Most, Packed, Restore, Taken, Value, Waiting};
-use super::super::state::{PackChange, ShardState, Unread};
+use super::super::state::{PackChange, Parts, ShardState, Unread};
 
 /// One request of the archiver, or of who reads packs.
 pub(crate) enum ArchiveOp {
@@ -34,12 +38,22 @@ pub(crate) enum ArchiveOp {
     /// Removes those of these Flows that are still what a stored pack has.
     Remove { packed: Vec<Packed>, done: Done<()> },
     /// Changes which packs there are, on shard 0.
-    Pack { change: PackChange, done: Done<()> },
-    /// Takes a Flow of a pack back, for a client; what `FLOW.GET` tells of it
-    /// then.
+    Pack {
+        change: Box<PackChange>,
+        done: Done<()>,
+    },
+    /// Takes a Flow of a pack back, for a client, while `packs` still has that
+    /// pack; what `FLOW.GET` tells of it then.
     Restore {
         restore: Box<Restore>,
+        packs: Arc<Packs>,
         done: Done<Term>,
+    },
+    /// Has the Flow under this key, which was erased from the packs, not archived,
+    /// if it finished in that time; what there is of it.
+    Erase {
+        erased: Box<(Parts, Span)>,
+        done: Done<Option<OnNode>>,
     },
     /// Tells the node's retention once each pack stored before is shown, on
     /// shard 0.
@@ -56,6 +70,7 @@ impl ArchiveOp {
             | Self::Take { .. }
             | Self::Pack { .. }
             | Self::Restore { .. }
+            | Self::Erase { .. }
             | Self::Ready { .. } => 1,
         }
     }
@@ -66,6 +81,7 @@ impl ArchiveOp {
             Self::Take { done, .. } => done(Err(error)),
             Self::Values { done, .. } => done(Err(error)),
             Self::Restore { done, .. } => done(Err(error)),
+            Self::Erase { done, .. } => done(Err(error)),
             Self::Ready { done } => done(Err(error)),
             Self::Remove { done, .. } | Self::Pack { done, .. } => done(Err(error)),
         }
@@ -102,17 +118,35 @@ pub(super) fn handle(
             Finish::boxed(done)
         }
         ArchiveOp::Pack { change, done } => {
-            let (result, change) = state.change_pack(change);
+            let (result, change) = state.change_pack(*change);
             log.extend(change);
             Finish::boxed(move |durable| done(durable.and(result)))
         }
-        ArchiveOp::Restore { restore, done } => {
-            let restored = state.restore_packed(now, &restore);
+        ArchiveOp::Restore {
+            restore,
+            packs,
+            done,
+        } => {
+            // An erase may have taken it out of its pack since that was read.
+            let pack = std::str::from_utf8(&restore.pack);
+            let restored = if pack.is_ok_and(|pack| packs.is_stored(pack)) {
+                state.restore_packed(now, &restore)
+            } else {
+                Err(ServiceError::Busy)
+            };
             let told = restored.map(|(told, change)| {
                 log.extend(Some(change));
                 told
             });
             Finish::boxed(move |durable| done(durable.and(told)))
+        }
+        ArchiveOp::Erase { erased, done } => {
+            let there = state.erase_here(&erased.0, erased.1);
+            let there = there.map(|(there, change)| {
+                log.extend(change);
+                there
+            });
+            Finish::boxed(move |durable| done(durable.and(there)))
         }
         ArchiveOp::Ready { done } => {
             let retention_ms = state.retention_ms();

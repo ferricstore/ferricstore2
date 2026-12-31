@@ -9,27 +9,39 @@ mod names;
 mod readers;
 mod reads;
 mod status;
+mod turns;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use wf_application::commands::flow::Term;
-use wf_application::commands::flow::archive::Waiting;
+use wf_application::commands::flow::archive::{Command, Waiting};
 use wf_application::commands::flow::policy::{PolicySet, archive_class};
-use wf_application::commands::queue::ServiceError;
+use wf_application::commands::queue::{Reply, ServiceError};
 use wf_ports::archive::PackStore;
 
 use super::router::Router;
 use super::{NodeError, QueueNode};
 
 pub(super) use archiver::Running;
-pub(super) use reads::{get, list, restore};
 pub use status::ArchiveStanding;
-pub(super) use status::{measured, status};
+pub(super) use status::measured;
 
 use cache::Cache;
 use readers::Readers;
+use turns::Turns;
+
+/// Answers a `FLOW.ARCHIVE` command.
+pub(super) fn run(router: &Arc<Router>, command: Command, reply: Reply<Term>) {
+    match command {
+        Command::Status => status::status(router, reply),
+        Command::Get(get) => reads::get(router, *get, reply),
+        Command::List(list) => reads::list(router, *list, reply),
+        Command::Restore(restore) => reads::restore(router, *restore, reply),
+        Command::Erase(erase) => reads::erase(router, *erase, reply),
+    }
+}
 
 /// Where a node keeps finished Flows, and how.
 #[derive(Clone)]
@@ -99,6 +111,8 @@ pub(crate) struct Archive {
     readers: Readers,
     /// What they read before.
     cache: Mutex<Cache>,
+    /// Whose turn it is to write packs.
+    turns: Turns,
 }
 
 impl Archive {
@@ -198,6 +212,7 @@ impl QueueNode {
             standing: Mutex::default(),
             readers,
             cache: Mutex::default(),
+            turns: Turns::default(),
         });
         // Last: one whose threads do not all run is none, and nobody waits for it.
         self.archiver = Some(Running::start(router, Arc::clone(&archive), threads)?);
