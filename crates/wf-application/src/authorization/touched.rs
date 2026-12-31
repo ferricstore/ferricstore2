@@ -3,7 +3,7 @@
 //! may be limited to by their type. A request tells both, so a transport
 //! that checks one checks the other.
 
-use crate::commands::flow::FlowCommand;
+use crate::commands::flow::{FlowCommand, archive};
 use crate::commands::queue::{
     ClaimFlows, CreateFlows, PackedCompleteFlows, PackedCreateFlows, PackedMutationBatch,
 };
@@ -31,6 +31,8 @@ pub type ActsEmit<'a> = &'a mut dyn FnMut(Acts<'_>) -> Result<(), Refusal>;
 /// a shard checks. A login of some types runs no other (ADR-062): one that is missing here is refused
 /// before its request is read.
 const TELL_TYPES: &[&str] = &[
+    "FLOW.ARCHIVE.GET",
+    "FLOW.ARCHIVE.LIST",
     "FLOW.CANCEL",
     "FLOW.CANCEL_MANY",
     "FLOW.CLAIM_DUE",
@@ -154,6 +156,11 @@ impl Touched for FlowCommand {
             // Its owner is named without its type or a lease.
             Self::ValuePut(put) if put.reader.is_some() => emit(Acts::AtShard),
             Self::Get(get) if get.reader.is_some() => emit(Acts::AtShard),
+            // The pack tells its type, and the node asks the reader then.
+            Self::Archive(archive::Command::Get(get)) if get.reader.is_some() => {
+                emit(Acts::AtShard)
+            }
+            Self::Archive(archive::Command::List(list)) => emit(Acts::OnType(&list.flow_type)),
             Self::ValueMget(read) if read.reader.is_some() => emit(Acts::AtShard),
             // Every effect is checked against the lease it names.
             Self::Effect(command) if !command.reads() => emit(Acts::UnderLease),

@@ -102,6 +102,12 @@ pub fn visit_flow(command: &FlowCommand, emit: Emit<'_>) -> Result<(), Refusal> 
         | FlowCommand::RetentionCleanup(_)
         | FlowCommand::QueryIndexes(_)
         | FlowCommand::Archive(archive::Command::Status) => emit(GLOBAL),
+        FlowCommand::Archive(archive::Command::Get(get)) => {
+            emit(partition_or(get.partition_key.as_deref(), GLOBAL))
+        }
+        FlowCommand::Archive(archive::Command::List(list)) => {
+            emit(partition_or(list.partition_key.as_deref(), GLOBAL))
+        }
         FlowCommand::Mutate(_)
         | FlowCommand::StartAndClaim(_)
         | FlowCommand::Signal(_)

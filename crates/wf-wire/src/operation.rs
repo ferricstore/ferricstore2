@@ -145,6 +145,8 @@ pub const fn flow_name(code: u16) -> Option<&'static str> {
         0x0264 => "FLOW.WORKER_LEAVE",
         0x0265 => "FLOW.WORKERS",
         0x0266 => "FLOW.ARCHIVE.STATUS",
+        0x0267 => "FLOW.ARCHIVE.GET",
+        0x0268 => "FLOW.ARCHIVE.LIST",
         _ => return None,
     })
 }
@@ -225,6 +227,8 @@ pub fn flow_code(name: &str) -> u16 {
         "FLOW.WORKER_LEAVE" => 0x0264,
         "FLOW.WORKERS" => 0x0265,
         "FLOW.ARCHIVE.STATUS" => 0x0266,
+        "FLOW.ARCHIVE.GET" => 0x0267,
+        "FLOW.ARCHIVE.LIST" => 0x0268,
         _ => 0,
     }
 }

@@ -1,6 +1,7 @@
-//! `FLOW.ARCHIVE.STATUS` (ADR-068): what the archive has of finished Flows,
-//! what waits for it, and what went wrong last. Which packs there are is in
-//! the registry, a record of each ([`pack`]).
+//! The commands of the archive (ADR-068). `FLOW.ARCHIVE.STATUS` tells what it
+//! has of finished Flows, what waits for it, and what went wrong last; the others
+//! read those Flows ([`read`]). Which packs there are is in the registry, a
+//! record of each ([`pack`]).
 //!
 //! ```
 //! use wf_application::commands::flow::{FlowCommand, Term, archive, parse};
@@ -10,6 +11,7 @@
 //! ```
 
 pub mod pack;
+pub mod read;
 
 #[cfg(test)]
 mod tests;
@@ -26,6 +28,18 @@ use pack::Totals;
 pub enum Command {
     /// `FLOW.ARCHIVE.STATUS`.
     Status,
+    /// `FLOW.ARCHIVE.GET`.
+    Get(Box<read::Get>),
+    /// `FLOW.ARCHIVE.LIST`.
+    List(Box<read::List>),
+}
+
+impl Command {
+    /// Whether any member answers it: what waits, only the leader knows.
+    #[must_use]
+    pub const fn reads_only(&self) -> bool {
+        matches!(self, Self::Get(_) | Self::List(_))
+    }
 }
 
 /// What waits for the archive in one class.
@@ -64,16 +78,25 @@ pub struct Status {
 /// Whether `name` is one of these commands.
 #[must_use]
 pub fn is_archive(name: &str) -> bool {
-    name == "FLOW.ARCHIVE.STATUS"
+    matches!(
+        name,
+        "FLOW.ARCHIVE.STATUS" | "FLOW.ARCHIVE.GET" | "FLOW.ARCHIVE.LIST"
+    )
 }
 
 /// Reads one of these commands.
 ///
 /// # Errors
-/// An option it does not have.
+/// An option it does not have, or a malformed one.
 pub fn parse(name: &str, args: &Term) -> Result<Command, FlowError> {
-    Opts::new(name, args, &[])?;
-    Ok(Command::Status)
+    match name {
+        "FLOW.ARCHIVE.GET" => read::get(args).map(Box::new).map(Command::Get),
+        "FLOW.ARCHIVE.LIST" => read::list(args).map(Box::new).map(Command::List),
+        _ => {
+            Opts::new(name, args, &[])?;
+            Ok(Command::Status)
+        }
+    }
 }
 
 fn time(ms: Option<u64>) -> Term {

@@ -122,6 +122,7 @@ impl FlowCommand {
             | Self::Info(_) => true,
             Self::Governance(command) => !command.listed().is_empty(),
             Self::Fork(command) => command.reads_only(),
+            Self::Archive(command) => command.reads_only(),
             _ => false,
         }
     }

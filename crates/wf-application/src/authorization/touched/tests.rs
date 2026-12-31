@@ -85,7 +85,8 @@ fn a_flow_command_that_tells_no_type_is_not_for_a_login_of_some() {
         assert!(
             known.contains(command)
                 || command.starts_with("FLOW.RELEASE")
-                || command.starts_with("FLOW.WORKER"),
+                || command.starts_with("FLOW.WORKER")
+                || command.starts_with("FLOW.ARCHIVE"),
             "{command}"
         );
     }

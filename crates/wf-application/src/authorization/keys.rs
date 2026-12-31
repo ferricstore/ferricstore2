@@ -72,7 +72,9 @@ pub fn access(command: &str) -> Access {
         | "FLOW.VALUE.MGET"
         | "FLOW.FORK.GET"
         | "FLOW.WORKERS"
-        | "FLOW.ARCHIVE.STATUS" => Access::Read,
+        | "FLOW.ARCHIVE.STATUS"
+        | "FLOW.ARCHIVE.GET"
+        | "FLOW.ARCHIVE.LIST" => Access::Read,
         "FLOW.CREATE"
         | "FLOW.CREATE_MANY"
         | "FLOW.WORKER_HEARTBEAT"
@@ -230,6 +232,12 @@ pub fn flow(command: &FlowCommand) -> Vec<&[u8]> {
         | FlowCommand::RetentionCleanup(_)
         | FlowCommand::QueryIndexes(_)
         | FlowCommand::Archive(archive::Command::Status) => vec![GLOBAL],
+        FlowCommand::Archive(archive::Command::Get(get)) => {
+            vec![partition_or(get.partition_key.as_deref(), GLOBAL)]
+        }
+        FlowCommand::Archive(archive::Command::List(list)) => {
+            vec![partition_or(list.partition_key.as_deref(), GLOBAL)]
+        }
         // One Flow, by its partition or id.
         FlowCommand::Mutate(_)
         | FlowCommand::StartAndClaim(_)

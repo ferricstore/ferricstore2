@@ -328,3 +328,20 @@ pub(super) const SPAWN_CHILDREN: Spec = &[
     ),
     ("HISTORY_MAX_EVENTS", "history_max_events", Positive),
 ];
+
+pub(super) const ARCHIVE_GET: Spec = &[
+    ("PARTITION", "partition_key", Partition),
+    ("FROM", "from_ms", NonNegative),
+    ("TO", "to_ms", NonNegative),
+    ("HISTORY", "history", NonNegative),
+    ("MAXBYTES", "max_bytes", NonNegative),
+];
+
+pub(super) const ARCHIVE_LIST: Spec = &[
+    ("PARTITION", "partition_key", Partition),
+    ("STATE", "state", Binary),
+    ("FROM", "from_ms", NonNegative),
+    ("TO", "to_ms", NonNegative),
+    ("LIMIT", "limit", Positive),
+    ("CURSOR", "cursor", Binary),
+];

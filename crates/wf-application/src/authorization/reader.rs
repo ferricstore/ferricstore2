@@ -9,7 +9,7 @@ use std::sync::Arc;
 use super::compiled::CompiledUser;
 use super::keys;
 use super::rights::Rights;
-use crate::commands::flow::FlowCommand;
+use crate::commands::flow::{FlowCommand, archive};
 use crate::commands::queue::ServiceError;
 use crate::routing::Partition;
 
@@ -100,6 +100,7 @@ impl Reader {
     pub fn carry(command: &mut FlowCommand, reader: impl Fn() -> Option<Self>) {
         match command {
             FlowCommand::Get(get) => get.reader = reader(),
+            FlowCommand::Archive(archive::Command::Get(get)) => get.reader = reader(),
             FlowCommand::ValueMget(read) => read.reader = reader(),
             FlowCommand::ValuePut(put) if put.named.is_some() => put.reader = reader(),
             command => keys::lend(command, reader),
