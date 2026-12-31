@@ -230,7 +230,8 @@ Clients are told of it (`flow_archive` in the handshake) since step 3. Older nod
 **Step 6**, 31 Dec 2026, against MinIO with versioning. Three Flows in one pack, one erased, a moment of the backup, a second one erased and a fourth Flow packed; then a restore of that moment. The node found
 none of the three. With the guide's commands, taken from the guide and run by the AWS CLI, the second and the third were read, the first stayed gone, the pack of the fourth was named as unknown, the second
 was erased again, and the bucket had the one pack that the node knows. A first form of the guide compared times: the review showed that a store which tells whole seconds hides what was deleted in the
-second of the restored moment. MinIO took the two rules that delete; it has no Glacier, so the one that moves was checked against the AWS documentation only.
+second of the restored moment. A second form took away one delete marker of each object; AWS adds one for each delete that is sent, also of what is deleted, and a delete that failed half way is sent again.
+MinIO adds none, so that was tried with an object that was written and deleted twice. MinIO took the two rules that delete; it has no Glacier, so the one that moves was checked against the AWS documentation only.
 
 **Step 5**, 31 Dec 2026, macOS (Apple M4 Max). Tests first: a pack without some of its Flows, its names, the registry, the command and its rights, and the shard failed before their code; of the 20 tests of
 a node, 19 (every other Flow reads as before; a run of a time; a pack written again and again keeps its place; a cursor; one that came back, waits or runs; a store that fails at each point; a pack that is
@@ -254,13 +255,13 @@ Found by the review, by the thread that reviews this work:
 - A pack that the log says is given up was left for 30 minutes by the next leader, and an erase had to wait for it. The test failed first.
 - An erase that gave up waiting took the archiver's turn away. The test failed first.
 
-By hand, a release build with 16 shards beside a real MinIO in a container, 200,000 Flows of 3 KB in 11 packs, on a machine that was very busy with other work:
+By hand, a release build with 16 shards beside a real MinIO in a container, 200,000 Flows of 3 KB in 11 packs, with all that the review found corrected:
 
 | | |
 |---|---|
-| 30 erases one after the other, one pack of 11 MB each | median 0.8 s, longest 1.1 s |
-| 32,500 reads by four clients meanwhile | each found what is there; median 1.6 ms, 99% within 29 ms (1.9 and 14 ms before) |
-| Creates by another client, before and meanwhile | median 27 and 23 ms |
+| 30 erases one after the other, one pack of 11 MB each | median 0.35 s, longest 0.6 s; 0.8 and 1.1 s in an earlier run on a machine that was very busy |
+| 20,500 reads by four clients meanwhile | each found what is there; median 1.2 ms, 99% within 12 ms (0.9 and 5 ms before) |
+| Creates by another client, before and meanwhile | median 4.2 and 5.0 ms |
 | 100 other Flows, compared with what was told before | the same; 11 packs, and 30 Flows fewer |
 | The node killed ten times in the middle of an erase | none of the ten was told as erased while a pack was left half written; all others are there |
 

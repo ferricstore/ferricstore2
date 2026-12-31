@@ -327,8 +327,8 @@ aws s3api put-bucket-versioning --bucket my-flows \
 ```
 
 After a [restore](#backup-and-restore) make the bucket fit what the node knows. Start
-the node with `--hold true`, so that it writes no pack, with no other node on this
-prefix, and ask it which objects it reads:
+the node with its archive's settings and `--hold true`, so that it writes no pack, with
+no other node on this prefix, and ask it which objects it reads:
 
 ```sh
 bucket=my-flows prefix=production/
@@ -341,11 +341,12 @@ wc -l node.txt
 
 **Go on only if `node.txt` has two lines for each pack** that `FLOW.ARCHIVE.STATUS`
 counts. With an empty one, from a node that was not reached or has the wrong data, all the
-bucket has would look unknown below. Take back those that are deleted:
+bucket has would look unknown below. Take back those that are deleted, all their delete markers,
+since a delete that was sent twice leaves two:
 
 ```sh
 aws s3api list-object-versions --bucket $bucket --prefix $prefix --output text \
-  --query 'DeleteMarkers[?IsLatest].[Key,VersionId]' | sort | join - node.txt |
+  --query 'DeleteMarkers[].[Key,VersionId]' | sort | join - node.txt |
 while read -r key version; do
   aws s3api delete-object --bucket $bucket --key "$key" --version-id "$version"
 done
@@ -355,14 +356,15 @@ And list what the bucket has beyond them:
 
 ```sh
 aws s3api list-objects-v2 --bucket $bucket --prefix $prefix --output text \
-  --query 'Contents[].[Key]' | sort | comm -13 node.txt - > unknown.txt
+  --query 'Contents[].[Key] || `[]`' | sort | comm -13 node.txt - > unknown.txt
 ```
 
 The node neither reads nor erases what is in the packs of `unknown.txt`. What it had
 itself at the restored moment it packs again. Flows that began and ended after that are
 only here: move these objects out of the prefix if you may need them, else delete
 them. Then start the node without `--hold`, and **erase again** what was erased since
-that moment: it is back.
+that moment: it is back. So is a pack that a rule of the bucket deleted a few days ago, until
+the rule runs again, within a day or two.
 
 ## A group: how members find each other
 
