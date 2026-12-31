@@ -28,7 +28,7 @@ modules = { value = true, workflow = true, claim = true, governance = true, leas
 kind = "runtime"
 normal = ["wf-types", "wf-domain"]
 dev = ["wf-test-support"]
-modules = { client = true, consensus = true, state = true, projection = true, blob = true, clock = true, id_source = true, notification = true, snapshot = true, log = true }
+modules = { client = true, consensus = true, state = true, projection = true, blob = true, clock = true, id_source = true, notification = true, snapshot = true, log = true, archive = true }
 external_normal = [
   { name = "sha2", version = "=0.11.0", features = [], default_features = false },
 ]
@@ -58,6 +58,26 @@ external_normal = [
   # ADR-054: the disk's free space and the kernel's page.
   { name = "rustix", version = "=1.1.6", features = ["fs", "param", "std"], default_features = false },
   { name = "sha2", version = "=0.11.0", features = [], default_features = false },
+]
+
+# ADR-068: packs of finished Flows and the object store that keeps them.
+[packages.wf-archive]
+kind = "runtime"
+normal = ["wf-ports"]
+dev = []
+modules = { pack = true, store = true }
+external_normal = [
+  { name = "crc32fast", version = "=1.5.5", features = ["std"], default_features = false },
+  # `object_store` brings no HTTP client here: it asks through hyper and rustls.
+  { name = "hyper", version = "=1.13.0", features = ["client", "http1", "server"], default_features = false },
+  { name = "hyper-util", version = "=0.1.21", features = ["http1", "server-graceful", "tokio"], default_features = false },
+  { name = "object_store", version = "=0.14.3", features = ["aws-base", "ring"], default_features = false },
+  { name = "rustls", version = "=0.23.46", features = ["ring", "std", "tls12"], default_features = false },
+  { name = "rustls-pki-types", version = "=1.16.0", features = ["std"], default_features = false },
+  { name = "sha2", version = "=0.11.0", features = [], default_features = false },
+  { name = "tokio", version = "=1.54.1", features = ["io-util", "net", "rt-multi-thread", "sync", "time"], default_features = false },
+  { name = "tokio-rustls", version = "=0.26.6", features = ["ring", "tls12"], default_features = false },
+  { name = "zstd", version = "=0.14.6", features = [], default_features = false },
 ]
 
 [packages.wf-consensus]

@@ -11,6 +11,9 @@ yanked = "deny"
 unmaintained = "all"
 unsound = "all"
 unused-ignored-advisory = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "ADR-068: chrono is unmaintained, with no known fault. object_store 0.14.3 has it in its API and leaves it for jiff in its next breaking release (apache/arrow-rs-object-store#909). Only the archive reaches it, for the store's own dates and its credentials' end. Re-review on object_store updates." },
+]
 
 [licenses]
 include-dev = true
@@ -21,7 +24,8 @@ confidence-threshold = 0.93
 # Zlib (permissive, OSI-approved) is foldhash's licence (ADR-015).
 # ISC (ring, rustls-webpki, untrusted) and BSD-3-Clause (subtle) are
 # permissive, OSI-approved licences of the TLS stack (ADR-028).
-allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0", "Zlib"]
+# BSD-2-Clause (permissive, OSI-approved) is of a part of zstd (ADR-068).
+allow = ["Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0", "Zlib"]
 unused-allowed-license = "warn"
 
 [licenses.private]

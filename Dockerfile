@@ -5,6 +5,9 @@ COPY . .
 RUN cargo build --release --locked --bin ferricstore2
 
 FROM debian:bookworm-slim
+# The archive (ADR-068) trusts these when it asks S3.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
 RUN useradd --system --uid 10001 --home /data ferricstore \
  && mkdir -p /data && chown ferricstore /data
 COPY --from=build /src/target/release/ferricstore2 /usr/local/bin/ferricstore2

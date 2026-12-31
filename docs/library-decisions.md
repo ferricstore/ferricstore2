@@ -21,6 +21,8 @@ These are preferred candidates and evaluation gates, not installed dependencies.
 | Concurrent/unsafe checks | Loom and Miri where applicable | Bounded interleavings and UB detection, plus actual concurrency/fault tests |
 | Proofs (tests only) | Verus and its `vstd` ([ADR-040](adr/040-proven-twins-of-consensus-rules.md)) | Proven twins of synchronous consensus rules in the tooling crate wf-proofs; runtime crates name it as a dev dependency only |
 | Simulation (tests only) | Our own harness on Tokio's paused clock ([ADR-041](adr/041-deterministic-simulation-of-groups.md)); turmoil and madsim were weighed | A group's members, network, disks and snapshot stores in one test thread, faults drawn from a seed; production code meets it through a generic transport that compiles to the TCP one; Tokio seeded through `--cfg tokio_unstable` in the simulation's own build (`scripts/simulate.sh`) only |
+| Object store | `object_store` with `aws-base` and `ring`, over the node's own hyper and rustls ([ADR-068](adr/068-finished-flows-are-kept-in-s3.md)) | wf-archive only; signing, retries, roles and their renewal are its work, connections are ours |
+| Compression | `zstd` without its default features ([ADR-068](adr/068-finished-flows-are-kept-in-s3.md)) | wf-archive only: the blocks of a pack |
 | Architecture | Cargo graph allowlist + visibility/compile-fail + evaluate archunit | Closest proposed arch_test-style rule library; do not assume syntax analysis catches macros/re-exports |
 | Standards | rustfmt, rustc warnings, Clippy all/pedantic with selected restrictions | Enforce baseline conventions and narrowly justified exceptions |
 | Dependency policy | cargo-deny | Reviewed advisory, license, source and transitive dependency exceptions |

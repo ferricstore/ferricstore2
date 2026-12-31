@@ -6,6 +6,7 @@ members = [
     "crates/wf-ports",
     "crates/wf-application",
     "crates/wf-storage",
+    "crates/wf-archive",
     "crates/wf-consensus",
     "crates/wf-projection",
     "crates/wf-wire",
@@ -33,6 +34,7 @@ wf-domain = { path = "crates/wf-domain" }
 wf-ports = { path = "crates/wf-ports" }
 wf-application = { path = "crates/wf-application" }
 wf-storage = { path = "crates/wf-storage" }
+wf-archive = { path = "crates/wf-archive" }
 wf-consensus = { path = "crates/wf-consensus" }
 wf-projection = { path = "crates/wf-projection" }
 wf-wire = { path = "crates/wf-wire" }
@@ -81,6 +83,10 @@ hyper-util = { version = "=0.1.21", default-features = false, features = ["http1
 # ADR-038: the HTTP API's JSON envelopes (1.0.157 for RUSTSEC-2026-0649/0650);
 # floats read back exactly.
 serde_json = { version = "=1.0.157", default-features = false, features = ["float_roundtrip", "std"] }
+# ADR-068: the archive's object store, without its own HTTP client (hyper and
+# rustls above are used), and the compression of its packs.
+object_store = { version = "=0.14.3", default-features = false, features = ["aws-base", "ring"] }
+zstd = { version = "=0.14.6", default-features = false }
 # ADR-040: Verus's library, for wf-proofs only (tests). Outside Verus its
 # ghost code is erased; its date must match the pinned Verus release.
 vstd = { version = "=0.0.0-2026-12-13-1030", default-features = false, features = ["std"] }

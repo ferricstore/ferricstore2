@@ -264,11 +264,12 @@ lint levels, changed thresholds or a missing config. The CI wrapper selects this
 root config explicitly. See the official [nesting lint](https://rust-lang.github.io/rust-clippy/stable/index.html#excessive_nesting)
 and [complexity lint](https://rust-lang.github.io/rust-clippy/stable/index.html#cognitive_complexity).
 
-`deny.toml` permits MIT, Apache-2.0 and verified Unicode-3.0 third-party licenses, rejects unknown
+`deny.toml` permits MIT, Apache-2.0, BSD, ISC, Zlib and verified Unicode-3.0 third-party licenses, rejects unknown
 registries and unapproved Git sources, duplicate versions and wildcard requirements, and
 denies yanked, unmaintained and unsound dependencies. Unpublished workspace
 packages are exempt only from license declarations. Third-party dev/build
-dependencies remain audited. There are no advisory ignores. Three exact
+dependencies remain audited. One advisory is ignored: chrono is unmaintained, and
+`object_store` needs it until its next breaking release ([ADR-068](adr/068-finished-flows-are-kept-in-s3.md)). Three exact
 duplicate-version exceptions cover `syn@2.0.119`, `thiserror@1.0.69` and
 `thiserror-impl@1.0.69`: the reviewed architecture/Serde tooling requires
 incompatible upstream majors. Every exception has its chain and review owner in
