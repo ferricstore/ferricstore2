@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use wf_application::commands::flow::Term;
 use wf_application::commands::queue::{QueueService, ServiceError};
 use wf_consensus::group::NEWEST;
-use wf_node::composition::QueueNode;
+use wf_node::composition::{ArchiveStanding, QueueNode};
 
 use super::super::call;
 use super::super::replica::{MEMBERS, open_with, peers, serving};
@@ -109,9 +109,16 @@ fn a_node_without_an_archive_says_so_and_what_waits_for_one() -> TestResult {
     let waits = |told: &Term| Ok(class(told, "audit").is_some());
     let told = until(&node, waits)?;
     assert_eq!(field(&told, "configured"), Term::Bool(false));
-    assert_eq!(node.measure().archive, None);
+    // No pack is tried, and none will be until somebody sees to it.
+    let failing = ArchiveStanding {
+        failing: true,
+        ..ArchiveStanding::default()
+    };
+    assert_eq!(node.measure().archive, Some(failing));
     assert_eq!(count(&told, "audit", "waiting")?, 1);
     assert_eq!(class(&told, "cold"), None);
+    policy(&node, "t", Term::Nil)?;
+    assert_eq!(node.measure().archive, None);
     Ok(())
 }
 

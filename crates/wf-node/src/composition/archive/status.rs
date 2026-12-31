@@ -21,12 +21,14 @@ use super::Archive;
 /// only the leader knows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ArchiveStanding {
-    /// Whether the last try failed.
+    /// Whether the last try failed, or there can be none: a type's policy names
+    /// a class, and the node has no archive.
     pub failing: bool,
     /// The Flows that wait for a pack.
     pub waiting: u64,
-    /// When the retention of the first of them ended, in milliseconds since
-    /// 1970; `None` when none waits.
+    /// Since when the first of them that can be read waits, in milliseconds
+    /// since 1970: the end of its retention, or when all there was went into a
+    /// pack last. `None` when none waits.
     pub waiting_since: Option<u64>,
     /// How many of them could not be read.
     pub unreadable: u64,
@@ -38,17 +40,31 @@ pub struct ArchiveStanding {
     pub bytes: u64,
 }
 
-/// How the archive of `router`'s node stands, if it has one.
+/// How the archive of `router`'s node stands; `None` when it has none and no
+/// type names a class.
 pub(in crate::composition) fn measured(router: &Router) -> Option<ArchiveStanding> {
-    let archive = router.archive.get()?;
+    let archive = router.archive.get();
+    if archive.is_none() && !router.packs.wanted() {
+        return None;
+    }
     let packs = router.packs.totals().into_values();
-    let kept = |total: Totals, class: Totals| Totals {
-        packs: total.packs.saturating_add(class.packs),
-        flows: total.flows.saturating_add(class.flows),
-        bytes: total.bytes.saturating_add(class.bytes),
-        ..total
+    let kept = |all: ArchiveStanding, class: Totals| ArchiveStanding {
+        packs: all.packs.saturating_add(class.packs),
+        flows: all.flows.saturating_add(class.flows),
+        bytes: all.bytes.saturating_add(class.bytes),
+        ..all
     };
-    let kept = packs.fold(Totals::default(), kept);
+    let kept = packs.fold(ArchiveStanding::default(), kept);
+    // The rest is the leader's to tell, whatever its archiver was at before.
+    if router.serving().is_err() {
+        return Some(kept);
+    }
+    let Some(archive) = archive else {
+        return Some(ArchiveStanding {
+            failing: true,
+            ..kept
+        });
+    };
     let standing = archive.standing();
     let unread = standing.unread.values().map(|unread| unread.flows);
     Some(ArchiveStanding {
@@ -56,21 +72,8 @@ pub(in crate::composition) fn measured(router: &Router) -> Option<ArchiveStandin
         waiting: standing.waiting.flows,
         waiting_since: standing.waiting.since,
         unreadable: unread.fold(0, u64::saturating_add),
-        packs: kept.packs,
-        flows: kept.flows,
-        bytes: kept.bytes,
+        ..kept
     })
-}
-
-/// What waits in every class.
-pub(super) fn total(classes: &BTreeMap<String, Waiting>) -> Waiting {
-    classes
-        .values()
-        .fold(Waiting::default(), |all, class| Waiting {
-            flows: all.flows.saturating_add(class.flows),
-            bytes: all.bytes.saturating_add(class.bytes),
-            since: all.since.into_iter().chain(class.since).min(),
-        })
 }
 
 /// What waits on every shard, by class.

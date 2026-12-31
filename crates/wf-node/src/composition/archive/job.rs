@@ -336,7 +336,9 @@ impl Job<'_> {
         let full = |error: wf_archive::pack::PackError| Ended::Failed(error.to_string());
         let objects = filled.packer.finish().map_err(full)?;
         let at = wall_ms();
-        let name = uuid::new(at)
+        // The order of the names is the order of the packs.
+        let last = self.router.packs.last();
+        let name = uuid::new(uuid::after(at, last.as_deref()))
             .ok_or_else(|| Ended::Failed("the system gave no random bytes".to_owned()))?;
         tried.push(name.clone());
         self.change(PackChange::Begin {

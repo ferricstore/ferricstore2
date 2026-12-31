@@ -61,8 +61,27 @@ struct Standing {
     failed: Option<(u64, String)>,
     /// By class; one of which all could be read is not here.
     unread: BTreeMap<String, Unread>,
-    /// What waited when it looked last, of every class.
+    /// What waited when it looked last, of every class; since when is of those
+    /// that can be read.
     waiting: Waiting,
+}
+
+impl Standing {
+    /// Notes what waits for each class.
+    fn look(&mut self, classes: &[(String, Waiting)]) {
+        let waits = |class: &String| classes.iter().any(|(name, _)| name == class);
+        self.unread.retain(|class, _| waits(class));
+        self.waiting = Waiting::default();
+        for (class, waiting) in classes {
+            let unread = self.unread.get(class).map_or(0, |unread| unread.flows);
+            let since = waiting.since.filter(|_| waiting.flows > unread);
+            self.waiting = Waiting {
+                flows: self.waiting.flows.saturating_add(waiting.flows),
+                bytes: self.waiting.bytes.saturating_add(waiting.bytes),
+                since: self.waiting.since.into_iter().chain(since).min(),
+            };
+        }
+    }
 }
 
 /// A node's archive.

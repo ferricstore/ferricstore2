@@ -58,6 +58,12 @@ impl Packs {
         self.wanted.load(Ordering::Relaxed)
     }
 
+    /// The name of the last pack.
+    pub(crate) fn last(&self) -> Option<String> {
+        let packs = self.packs.read().unwrap_or_else(PoisonError::into_inner);
+        packs.last_key_value().map(|(name, _)| name.clone())
+    }
+
     /// The packs that were begun and are not stored, the oldest first.
     pub(crate) fn begun(&self) -> Vec<(String, Arc<Pack>)> {
         let packs = self.packs.read().unwrap_or_else(PoisonError::into_inner);

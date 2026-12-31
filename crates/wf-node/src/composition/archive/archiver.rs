@@ -93,23 +93,37 @@ struct Archiver {
     unknown: Reminder,
 }
 
+/// What waits for each class, the one that waits longest first. A class waits
+/// from when all of it was last packed, `ended` ago, at the earliest: what is
+/// older could not be read then.
+fn waiting(
+    shards: &[BTreeMap<String, OnShard>],
+    now: u64,
+    ended: impl Fn(&str) -> Option<Duration>,
+) -> Vec<(String, Waiting)> {
+    let mut classes: Vec<_> = status::sum(shards).into_iter().collect();
+    for (class, waiting) in &mut classes {
+        let ended = ended(class).map(|ended| {
+            let ago = u64::try_from(ended.as_millis()).unwrap_or(u64::MAX);
+            now.saturating_sub(ago)
+        });
+        let since = waiting.since;
+        waiting.since = since.map(|since| since.max(ended.unwrap_or_default()));
+    }
+    classes.sort_by_key(|(_, waiting)| waiting.since);
+    classes
+}
+
 /// Whether it is time for a pack of what waits, beside what could not be read:
-/// there is enough for one, or the first waited for `max_wait` and so did the
-/// class since all of it was packed, `ended` ago.
-fn due(
-    (waiting, now): (&Waiting, u64),
-    unread: Unread,
-    ended: Option<Duration>,
-    max_wait: Duration,
-) -> bool {
+/// there is enough for one, or it waited for `max_wait`.
+fn due((waiting, now): (&Waiting, u64), unread: Unread, max_wait: Duration) -> bool {
     let flows = waiting.flows.saturating_sub(unread.flows);
     let bytes = waiting.bytes.saturating_sub(unread.bytes);
     if flows >= PACK_FLOWS || bytes >= PACK_BYTES {
         return true;
     }
     let waited = waiting.since.map(|since| now.saturating_sub(since));
-    let waited = waited.is_some_and(|ms| Duration::from_millis(ms) >= max_wait);
-    waited && ended.is_none_or(|ended| ended >= max_wait)
+    waited.is_some_and(|ms| Duration::from_millis(ms) >= max_wait)
 }
 
 /// The shards where Flows wait for `class`, those of the first ones first.
@@ -138,9 +152,9 @@ impl Archiver {
         }
         loop {
             match self.step(&router) {
-                Ok(true) => {}
+                Ok(true) => self.succeeded(),
                 Ok(false) => return self.succeeded(),
-                Err(Ended::Stopped) => return,
+                Err(Ended::Stopped) => return self.rest(),
                 Err(Ended::Failed(why)) => return self.failed(why),
             }
         }
@@ -183,8 +197,9 @@ impl Archiver {
         for index in 0..router.shards.len() {
             shards.push(job.archive(index, |done| ArchiveOp::Waiting { done })?);
         }
-        let classes = status::sum(&shards);
-        archive.standing().waiting = status::total(&classes);
+        let ended = |class: &str| self.ended.get(class).map(Instant::elapsed);
+        let classes = waiting(&shards, wall_ms(), ended);
+        archive.standing().look(&classes);
         // Shard 0 answered after every change of a pack it was asked for, so
         // one that shows as begun now was not stored.
         self.delete_left(&job)?;
@@ -195,28 +210,29 @@ impl Archiver {
                 continue;
             }
             let unread = archive.standing().unread.get(&class).copied();
-            let ended = self.ended.get(&class).map(Instant::elapsed);
             let now = (&waiting, wall_ms());
-            if !due(now, unread.unwrap_or_default(), ended, max_wait) {
+            if !due(now, unread.unwrap_or_default(), max_wait) {
                 continue;
             }
+            let began = Instant::now();
             let (unread, full) = job.run(&class, &order(&shards, &class), &mut self.tried)?;
-            self.note(&class, unread);
+            self.note(&class, unread, full);
             if full {
                 self.ended.remove(&class);
             } else {
-                self.ended.insert(class, Instant::now());
+                self.ended.insert(class, began);
             }
             return Ok(true);
         }
         Ok(false)
     }
 
-    /// Notes what could not be read of `class`, and says so when it is news.
-    fn note(&self, class: &str, unread: Unread) {
+    /// Notes what could not be read of `class`, and says so when it is news. A
+    /// `full` pack ended before it saw all there is.
+    fn note(&self, class: &str, unread: Unread, full: bool) {
         let mut standing = self.archive.standing();
         let before = standing.unread.get(class).copied().unwrap_or_default();
-        if unread == before {
+        if unread == before || (full && unread.flows <= before.flows) {
             return;
         }
         if unread.flows == 0 {

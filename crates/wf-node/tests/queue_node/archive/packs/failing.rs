@@ -233,6 +233,15 @@ fn a_flow_that_cannot_be_read_stays_and_the_others_go() -> TestResult {
     let told = until(&node, |_| Ok(true))?;
     assert_eq!(count(&told, "audit", "packs")?, 1);
     assert_eq!(count(&told, "audit", "begun")?, 0);
+    // The metrics tell it by itself: nothing else waits, however long it does.
+    let measured = node.measure().archive.ok_or("no archive")?;
+    assert_eq!((measured.waiting, measured.unreadable), (1, 1));
+    assert_eq!(measured.waiting_since, None);
+    // One that waits no more is not one that could not be read.
+    policy(&node, "u", text("audit"))?;
+    policy(&node, "t", Term::Nil)?;
+    let told = until(&node, |told| Ok(count(told, "audit", "unreadable")? == 0))?;
+    assert_eq!(count(&told, "audit", "waiting")?, 0);
     Ok(())
 }
 

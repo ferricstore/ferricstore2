@@ -93,6 +93,24 @@ fn a_leader_that_ends_in_the_middle_of_a_pack_loses_nothing() -> TestResult {
     Ok(())
 }
 
+/// Its archiver may wait for the store long after it led.
+#[test]
+fn what_waits_is_told_by_the_leader_alone() -> TestResult {
+    let group = Group::new("archive-packs-handed")?;
+    let (led, leader, client) = group.leader("probe-2")?;
+    client.hold(Some(".fpi"));
+    finish(leader, "t", "a", 1)?;
+    assert!(client.holds());
+    let told = leader.measure().archive.ok_or("no archive")?;
+    assert_eq!((told.waiting, told.failing), (1, false));
+    let next = leader.hand_over(Duration::from_secs(10));
+    assert!(next.is_some_and(|next| next != led));
+    let told = leader.measure().archive.ok_or("no archive")?;
+    assert_eq!((told.waiting, told.waiting_since), (0, None));
+    client.hold(None);
+    Ok(())
+}
+
 /// What it wrote cannot be stored in the log, and nobody waits for that.
 #[test]
 fn a_leader_without_its_group_stops_at_once() -> TestResult {

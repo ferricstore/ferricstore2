@@ -35,9 +35,25 @@ pub(super) fn time_of(uuid: &str) -> Option<u64> {
     long.then_some(high << 16 | low)
 }
 
+/// The time for one that comes after `last`, whatever the clock says.
+pub(super) fn after(now: u64, last: Option<&str>) -> u64 {
+    let last = last.and_then(time_of);
+    last.map_or(now, |last| now.max(last.saturating_add(1)))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{new, time_of, version_7};
+    use super::{after, new, time_of, version_7};
+
+    #[test]
+    fn a_clock_that_goes_back_makes_no_id_that_comes_before_the_last() {
+        let last = "0192e1a0-1234-7fff-bfff-ffffffffffff";
+        assert_eq!(after(7, None), 7);
+        assert_eq!(after(7, Some("none")), 7);
+        assert_eq!(after(7, Some(last)), 0x0192_e1a0_1235);
+        assert_eq!(after(0x0192_e1a0_1234, Some(last)), 0x0192_e1a0_1235);
+        assert_eq!(after(0x0192_e1a0_9999, Some(last)), 0x0192_e1a0_9999);
+    }
 
     #[test]
     fn an_id_is_a_version_7_uuid_of_its_time() {
