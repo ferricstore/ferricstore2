@@ -91,6 +91,19 @@ pub(super) fn int(value: u64) -> Value {
     i64::try_from(value).map_or(Value::Unsigned(value), Value::Int)
 }
 
+/// What this server can that an older one does not know.
+const CAN: [&str; 4] = [
+    // A claim may name the partitions it prefers (ADR-050).
+    "claim_preference",
+    // And the states (ADR-066).
+    "claim_state_preference",
+    // Workers may say that they live (ADR-067).
+    "worker_heartbeat",
+    // Finished Flows that are in packs can be read (ADR-068). Whether the node
+    // keeps any, FLOW.ARCHIVE.STATUS tells.
+    "flow_archive",
+];
+
 fn capabilities(handshake: &Handshake<'_>) -> Value {
     let opcodes = COMPACT_CODECS
         .iter()
@@ -103,7 +116,7 @@ fn capabilities(handshake: &Handshake<'_>) -> Value {
         .collect();
     let mut supported = vec!["typed_value"];
     supported.extend(COMPACT_CODECS.iter().map(|(name, _)| *name));
-    map(vec![
+    let mut told = vec![
         // The native protocol versions this server speaks; the Go SDK
         // refuses a server that does not list its own (audit gap G60).
         ("protocol_versions", Value::Arr(vec![int(1)])),
@@ -116,12 +129,6 @@ fn capabilities(handshake: &Handshake<'_>) -> Value {
                 ("field", text("deadline_ms")),
             ]),
         ),
-        // A claim may name the partitions it prefers (ADR-050).
-        ("claim_preference", Value::Bool(true)),
-        // And the states (ADR-066).
-        ("claim_state_preference", Value::Bool(true)),
-        // Workers may say that they live (ADR-067).
-        ("worker_heartbeat", Value::Bool(true)),
         (
             "limits",
             map(vec![
@@ -200,7 +207,9 @@ fn capabilities(handshake: &Handshake<'_>) -> Value {
                 ("shapes", texts(&FLOW_QUERY_SHAPES)),
             ]),
         ),
-    ])
+    ];
+    told.extend(CAN.map(|can| (can, Value::Bool(true))));
+    map(told)
 }
 
 /// The handshake reply body.

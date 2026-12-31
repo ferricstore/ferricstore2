@@ -6,8 +6,8 @@ mod estimate;
 
 use wf_application::commands::queue::ServiceError;
 
-use super::Request;
 use super::state::{Peeked, PolicyCommand};
+use super::{ArchiveOp, Request};
 
 impl Request {
     /// The items it carries, at least one: its weight in the shard's
@@ -64,6 +64,7 @@ impl Request {
             | Self::HistoryEncoded { .. }
             | Self::QueryEncoded { .. }
             | Self::VerifyCold { .. }
+            | Self::Archive(ArchiveOp::Ready { .. })
             | Self::OldestDue { .. } => true,
             _ => false,
         }

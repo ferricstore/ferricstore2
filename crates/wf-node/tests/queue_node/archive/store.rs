@@ -15,6 +15,14 @@ struct Told {
     held: Option<&'static str>,
     /// How many writes waited.
     waited: usize,
+    /// Every read waits.
+    reads_held: bool,
+    /// How many reads wait.
+    reading: usize,
+    /// What a name that has this in it needs before it is read.
+    frozen: Option<&'static str>,
+    /// How many objects were asked for.
+    asked: usize,
     closed: bool,
 }
 
@@ -73,6 +81,48 @@ impl Store {
         !timeout.timed_out()
     }
 
+    /// Makes every read wait, or none.
+    pub(super) fn hold_reads(&self, hold: bool) {
+        self.told().reads_held = hold;
+        self.changed.notify_all();
+    }
+
+    /// Waits until `count` reads wait; whether they do within 20 seconds.
+    pub(super) fn reads(&self, count: usize) -> bool {
+        let told = self.told();
+        let wait = Duration::from_secs(20);
+        let waited = self
+            .changed
+            .wait_timeout_while(told, wait, |told| told.reading < count);
+        let (told, timeout) = waited.unwrap_or_else(PoisonError::into_inner);
+        drop(told);
+        !timeout.timed_out()
+    }
+
+    /// Whether objects with `part` in their name have to be thawed.
+    pub(super) fn freeze(&self, part: Option<&'static str>) {
+        self.told().frozen = part;
+    }
+
+    /// How many objects were asked for so far.
+    pub(super) fn asked(&self) -> usize {
+        self.told().asked
+    }
+
+    /// Changes each object whose name ends with `end`; `None` takes it away.
+    pub(super) fn turn(&self, end: &str, turn: impl Fn(Vec<u8>) -> Option<Vec<u8>>) {
+        let mut objects = self.objects();
+        let all = std::mem::take(&mut *objects);
+        objects.extend(all.into_iter().filter_map(|(name, bytes)| {
+            let bytes = if name.ends_with(end) {
+                turn(bytes)?
+            } else {
+                bytes
+            };
+            Some((name, bytes))
+        }));
+    }
+
     /// The names of the objects.
     pub(super) fn names(&self) -> Vec<String> {
         self.objects().keys().cloned().collect()
@@ -109,13 +159,24 @@ impl PackStore for Store {
     }
 
     fn read(&self, parts: &[Part], _limit: Duration) -> Vec<Result<Vec<u8>, StoreError>> {
-        let told = self.told();
+        let mut told = self.told();
+        told.asked = told.asked.saturating_add(parts.len());
+        told.reading = told.reading.saturating_add(1);
+        self.changed.notify_all();
+        let mut told = self
+            .changed
+            .wait_while(told, |told| told.reads_held && !told.closed)
+            .unwrap_or_else(PoisonError::into_inner);
+        told.reading = told.reading.saturating_sub(1);
         let objects = self.objects();
         parts
             .iter()
             .map(|part| {
                 if told.down || told.closed {
                     return Err(down());
+                }
+                if told.frozen.is_some_and(|frozen| part.name.contains(frozen)) {
+                    return Err(StoreError::Frozen);
                 }
                 let object = objects.get(&part.name).ok_or(StoreError::Missing)?;
                 let Some(range) = &part.range else {

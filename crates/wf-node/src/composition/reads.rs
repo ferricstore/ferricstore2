@@ -7,6 +7,7 @@ mod encoded;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use wf_application::commands::flow::archive::Command;
 use wf_application::commands::flow::query;
 use wf_application::commands::flow::{FlowCommand, Term};
 use wf_application::commands::queue::Reply;
@@ -19,7 +20,7 @@ pub(super) use encoded::{
 };
 
 use super::router::{Router, WakeMask};
-use super::{flow, governance, info, policy};
+use super::{archive, flow, governance, info, policy};
 
 /// Answers a read-only command from this member's shards, deferring shard
 /// wakeups into `wakes` (and batching single-shard reads into `buckets`) when
@@ -43,6 +44,18 @@ pub(super) fn read(
                 buckets.flush(router, wakes);
             }
             policy::get(router, get, reply);
+        }
+        FlowCommand::Archive(Command::Get(get)) => {
+            if let (Some(buckets), Some(wakes)) = (buckets, wakes) {
+                buckets.flush(router, wakes);
+            }
+            archive::get(router, *get, reply);
+        }
+        FlowCommand::Archive(Command::List(list)) => {
+            if let (Some(buckets), Some(wakes)) = (buckets, wakes) {
+                buckets.flush(router, wakes);
+            }
+            archive::list(router, *list, reply);
         }
         FlowCommand::Info(read) => {
             if let (Some(buckets), Some(wakes)) = (buckets, wakes) {

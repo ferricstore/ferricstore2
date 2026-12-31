@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::TestResult;
+use super::{TestResult, store};
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -26,12 +26,17 @@ impl Node {
         let suffix = NEXT_DIR.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!("wf-docs-{}-{suffix}", std::process::id()));
         std::fs::create_dir(&dir)?;
+        let bucket = format!("http://127.0.0.1:{}", store::start()?);
         let mut child = Command::new(env!("CARGO_BIN_EXE_ferricstore2"))
             .args(["--port", "0", "--shards", "2"])
             .args(["--http-enabled", "true", "--http-port", "0"])
-            // Nothing of the archive is asked for before a Flow waited an hour.
             .args(["--archive-url", "s3://my-flows/examples"])
-            .args(["--archive-classes", "audit"])
+            .args(["--archive-classes", "audit", "--archive-max-wait-ms", "10"])
+            .env("AWS_ENDPOINT_URL", bucket)
+            .env("AWS_ALLOW_HTTP", "true")
+            .env("AWS_REGION", "eu-central-1")
+            .env("AWS_ACCESS_KEY_ID", "examples")
+            .env("AWS_SECRET_ACCESS_KEY", "examples")
             .args(["--stop-with-stdin", "true", "--data-dir"])
             .arg(&dir)
             .stdin(Stdio::piped())

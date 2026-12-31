@@ -44,7 +44,7 @@ fn ids(flows: &[Taken]) -> Vec<String> {
 }
 
 /// Waits until nothing waits in `class` and none of its packs is begun.
-fn until_packed(node: &QueueNode, class: &str, flows: i64) -> TestResult<Term> {
+pub(super) fn until_packed(node: &QueueNode, class: &str, flows: i64) -> TestResult<Term> {
     until(node, |told| {
         let is = |what: &str| count(told, class, what);
         Ok(is("flows")? >= flows && is("waiting")? == 0 && is("begun")? == 0)
@@ -64,7 +64,7 @@ fn waiting(path: &std::path::Path, store: &Arc<Store>, ids: &[&str]) -> TestResu
 
 /// Waits until `flows` Flows wait in the class `audit`, all of them on disk,
 /// where each takes 300 bytes at least.
-fn until_on_disk(node: &QueueNode, flows: i64) -> TestResult {
+pub(super) fn until_on_disk(node: &QueueNode, flows: i64) -> TestResult {
     until(node, |told| {
         let is = |what: &str| count(told, "audit", what);
         Ok(is("waiting")? == flows && is("waiting_bytes")? >= flows * 300)

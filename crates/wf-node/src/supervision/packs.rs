@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use wf_application::commands::flow::archive::pack::{Pack, Totals};
+use wf_application::commands::flow::archive::pack::{Pack, Stored, Totals};
 
 /// Every pack by its name, a version 7 UUID, so the oldest first.
 #[derive(Default)]
@@ -62,6 +62,21 @@ impl Packs {
     pub(crate) fn last(&self) -> Option<String> {
         let packs = self.packs.read().unwrap_or_else(PoisonError::into_inner);
         packs.last_key_value().map(|(name, _)| name.clone())
+    }
+
+    /// The stored packs that are `wanted`, the newest first.
+    pub(crate) fn stored(
+        &self,
+        wanted: impl Fn(&str, &Stored) -> bool,
+    ) -> Vec<(String, Arc<Pack>)> {
+        let packs = self.packs.read().unwrap_or_else(PoisonError::into_inner);
+        let stored = packs.iter().rev().filter(|(name, pack)| {
+            let stored = pack.stored.as_ref();
+            stored.is_some_and(|stored| wanted(name, stored))
+        });
+        stored
+            .map(|(name, pack)| (name.clone(), Arc::clone(pack)))
+            .collect()
     }
 
     /// The packs that were begun and are not stored, the oldest first.

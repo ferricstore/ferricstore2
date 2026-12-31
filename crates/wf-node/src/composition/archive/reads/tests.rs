@@ -1,0 +1,242 @@
+//! Searches over more packs than are read at once.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use wf_application::commands::flow::Term;
+use wf_application::commands::flow::archive::Command;
+use wf_application::commands::flow::archive::pack::Pack;
+use wf_application::commands::flow::archive::read::{Get, List};
+use wf_application::commands::flow::{FlowCommand, parse};
+use wf_archive::pack::{About, Flow, Packer};
+use wf_ports::archive::{PackStore, Part, StoreError};
+
+use crate::composition::archive::cache::Cache;
+use crate::composition::archive::readers::Readers;
+use crate::composition::archive::{Archive, ArchiveConfig, job, names};
+use crate::supervision::packs::Packs;
+
+use super::Search;
+
+type Checked = Result<(), Box<dyn std::error::Error>>;
+
+/// Objects in memory, and how many were asked for at a time.
+#[derive(Default)]
+struct Store {
+    objects: BTreeMap<String, Vec<u8>>,
+    asked: Mutex<Vec<usize>>,
+}
+
+impl PackStore for Store {
+    fn put(&self, _: &str, _: Vec<u8>) -> Result<(), StoreError> {
+        Err(StoreError::Failed("it is only read".to_owned()))
+    }
+
+    fn read(&self, parts: &[Part], _: Duration) -> Vec<Result<Vec<u8>, StoreError>> {
+        let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        asked.push(parts.len());
+        let read = parts.iter().map(|part| {
+            let object = self.objects.get(&part.name).ok_or(StoreError::Missing)?;
+            let range = part.range.clone().unwrap_or(0..u64::MAX);
+            let from = usize::try_from(range.start).unwrap_or(usize::MAX);
+            let to = usize::try_from(range.end).unwrap_or(usize::MAX);
+            let bytes = object.get(from..to.min(object.len()));
+            Ok(bytes.unwrap_or_default().to_vec())
+        });
+        read.collect()
+    }
+
+    fn delete(&self, _: &str) -> Result<(), StoreError> {
+        Err(StoreError::Failed("it is only read".to_owned()))
+    }
+}
+
+/// The name of pack `number`.
+fn name(number: u64) -> String {
+    format!("00000000-{number:04x}-7000-8000-000000000000")
+}
+
+/// An archive of `count` packs, each with Flow `<number>` of type `t`, which
+/// finished at its number, twice, and the store it is in.
+fn archive(count: u64) -> Result<(Archive, Packs, Arc<Store>), Box<dyn std::error::Error>> {
+    let mut objects = BTreeMap::new();
+    let packs = Packs::default();
+    for number in 0..count {
+        let id = number.to_string();
+        let flow = Flow {
+            partition: b"p",
+            id: id.as_bytes(),
+            about: About {
+                flow_type: b"t",
+                state: b"completed",
+                created_at_ms: 0,
+                finished_at_ms: number,
+                version: 3,
+            },
+            body: b"\x01no Flow",
+        };
+        let mut packer = Packer::new();
+        packer.add(&flow)?;
+        packer.add(&flow)?;
+        let made = packer.finish()?;
+        let [data, index] = names::of("", "audit", &name(number));
+        objects.insert(data, made.data);
+        objects.insert(index, made.index);
+        let pack = Pack {
+            stored: Some(job::stored(made.summary)),
+            ..Pack::begin("audit", number)
+        };
+        packs.show(name(number).as_bytes(), Some(&pack.encode()));
+    }
+    let store = Arc::new(Store {
+        objects,
+        asked: Mutex::default(),
+    });
+    let (readers, _threads) = Readers::start().ok_or("no thread")?;
+    let archive = Archive {
+        config: ArchiveConfig {
+            store: Arc::clone(&store) as Arc<dyn PackStore>,
+            prefix: String::new(),
+            classes: vec!["audit".to_owned()],
+            max_wait: Duration::ZERO,
+            abandoned_after: Duration::ZERO,
+        },
+        standing: Mutex::default(),
+        readers,
+        cache: Mutex::new(Cache::default()),
+    };
+    Ok((archive, packs, store))
+}
+
+fn options(options: &[(&str, Term)]) -> Term {
+    let options = options.iter();
+    Term::Map(
+        options
+            .map(|(name, value)| (name.as_bytes().to_vec(), value.clone()))
+            .collect(),
+    )
+}
+
+fn get(id: &str) -> Result<Get, Box<dyn std::error::Error>> {
+    let of = [("id", Term::text(id)), ("partition_key", Term::text("p"))];
+    match parse("FLOW.ARCHIVE.GET", &options(&of))? {
+        FlowCommand::Archive(Command::Get(get)) => Ok(*get),
+        other => Err(format!("{other:?}").into()),
+    }
+}
+
+fn list(cursor: Term) -> Result<List, Box<dyn std::error::Error>> {
+    let of = [
+        ("type", Term::text("t")),
+        ("limit", Term::Int(1_000)),
+        ("cursor", cursor),
+    ];
+    match parse("FLOW.ARCHIVE.LIST", &options(&of))? {
+        FlowCommand::Archive(Command::List(list)) => Ok(*list),
+        other => Err(format!("{other:?}").into()),
+    }
+}
+
+/// The times of the Flows of an answer, and its cursor.
+fn told(list: &Term) -> (Vec<i64>, Term) {
+    let flows = match list.get(b"flows") {
+        Some(Term::List(flows)) => flows.as_slice(),
+        _ => &[],
+    };
+    let times = flows
+        .iter()
+        .filter_map(|flow| match flow.get(b"finished_at_ms") {
+            Some(Term::Int(at)) => Some(*at),
+            _ => None,
+        });
+    let cursor = list.get(b"cursor").cloned().unwrap_or(Term::Nil);
+    (times.collect(), cursor)
+}
+
+#[test]
+fn a_flow_is_looked_for_in_every_pack_64_at_a_time() -> Checked {
+    let (archive, packs, store) = archive(150)?;
+    let search = Search {
+        archive: &archive,
+        packs: &packs,
+        began: Instant::now(),
+    };
+    let found = search.get(&get("3")?, 0);
+    let [data, _] = names::of("", "audit", &name(3));
+    let said = format!(
+        "ERR the Flow is in the archive and cannot be read: {data}: the Flow is not what was \
+         written"
+    );
+    assert_eq!(found.map_err(|error| error.to_string()), Err(said));
+    let asked = store
+        .asked
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    // Their filters, then an index for each that says yes, then the block.
+    let filters: Vec<usize> = asked.iter().copied().filter(|count| *count > 1).collect();
+    assert_eq!(filters, [64, 64, 22]);
+    assert!(asked.len() < 12, "{asked:?}");
+    Ok(())
+}
+
+#[test]
+fn a_search_that_takes_too_long_says_how_to_make_it_shorter() -> Checked {
+    let (archive, packs, store) = archive(3)?;
+    let long_ago = Instant::now().checked_sub(Duration::from_secs(20));
+    let search = Search {
+        archive: &archive,
+        packs: &packs,
+        began: long_ago.ok_or("the clock began later")?,
+    };
+    let said = search.get(&get("3")?, 0).map_err(|error| error.to_string());
+    let expected = "ERR the Flow was not found in 20 seconds, and there are more packs: a time it \
+                    finished after or before makes the search shorter";
+    assert_eq!(said, Err(expected.to_owned()));
+    let asked = store.asked.lock().unwrap_or_else(PoisonError::into_inner);
+    assert!(asked.is_empty());
+    Ok(())
+}
+
+/// A list that is long is told in parts, so that others get their turn; each
+/// Flow once, though its pack has it twice.
+#[test]
+fn a_list_looks_into_64_packs_and_goes_on_from_there() -> Checked {
+    let (archive, packs, _) = archive(150)?;
+    let (mut all, mut counts, mut cursor) = (Vec::new(), Vec::new(), Term::Nil);
+    loop {
+        let search = Search {
+            archive: &archive,
+            packs: &packs,
+            began: Instant::now(),
+        };
+        let (times, next) = told(&search.list(&list(cursor)?)?);
+        counts.push(times.len());
+        all.extend(times);
+        cursor = next;
+        if cursor == Term::Nil {
+            break;
+        }
+    }
+    assert_eq!(counts, [64, 64, 22]);
+    let expected: Vec<i64> = (0..150).rev().collect();
+    assert_eq!(all, expected);
+    Ok(())
+}
+
+/// Even one that has no time left gets on.
+#[test]
+fn a_list_that_takes_too_long_tells_what_it_has() -> Checked {
+    let (archive, packs, _) = archive(70)?;
+    let long_ago = Instant::now().checked_sub(Duration::from_secs(5));
+    let search = Search {
+        archive: &archive,
+        packs: &packs,
+        began: long_ago.ok_or("the clock began later")?,
+    };
+    let (times, cursor) = told(&search.list(&list(Term::Nil)?)?);
+    assert_eq!(times.len(), 64);
+    assert_eq!(cursor, Term::text(&format!("{}:0", name(5))));
+    Ok(())
+}

@@ -50,6 +50,11 @@ fn hash_all(keys: &[Parts]) -> Vec<KeyHash> {
 }
 
 impl ShardState {
+    /// How long a finished Flow is kept that has no retention of its own.
+    pub(crate) const fn retention_ms(&self) -> u64 {
+        self.retention_ms
+    }
+
     pub(super) fn removal_slot(&self, entry: &Entry) -> Option<(u64, u64)> {
         removal_slot_of(self.retention_ms, entry)
     }

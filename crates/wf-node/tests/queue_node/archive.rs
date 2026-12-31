@@ -15,6 +15,7 @@ use super::{TestResult, directory, open};
 mod aside;
 mod packs;
 mod policy;
+mod read;
 mod status;
 mod store;
 
@@ -78,7 +79,9 @@ fn finish_in(
     (partition, id): (&str, &str),
     more: &[(&str, Term)],
 ) -> TestResult {
-    let mut start = vec![
+    // The first of two options of a name counts.
+    let mut start = more.to_vec();
+    start.extend([
         ("id", text(id)),
         ("type", text(flow_type)),
         ("initial_state", text("work")),
@@ -86,8 +89,7 @@ fn finish_in(
         ("payload", text("what it is about")),
         ("worker", text("w")),
         ("lease_ms", Term::Int(60_000)),
-    ];
-    start.extend_from_slice(more);
+    ]);
     let leased = run(node, "FLOW.START_AND_CLAIM", &start)??;
     let done = [
         ("id", text(id)),

@@ -31,8 +31,10 @@ fn each_has_an_opcode_and_a_text_form_and_the_handshake_says_so() -> TestResult 
     let mut client = Client::connect(&running)?;
     let hello = [("compression", bin("none"))];
     let (_, value) = typed(&mut client, HELLO, &hello)?;
-    let told = at(&value, &["capabilities", "worker_heartbeat"])?;
-    assert_eq!(told, &Typed::Bool(true));
+    for can in ["worker_heartbeat", "flow_archive"] {
+        let told = at(&value, &["capabilities", can])?;
+        assert_eq!(told, &Typed::Bool(true), "{can}");
+    }
     // The scripted node echoes the pool.
     let pool = (0, bin("gpu"));
     assert_eq!(beat(&mut client, "gpu", "a")?, pool);

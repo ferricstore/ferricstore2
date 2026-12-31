@@ -135,8 +135,8 @@ impl ShardState {
             };
             (
                 self.view(stored, &entry, &defaults).term(include),
-                value::requested_refs(&entry, &include.values),
-                value::payload_ref_of(&entry, include),
+                value::requested_refs(entry.meta.as_deref(), &include.values),
+                value::payload_ref_of(entry.meta.as_deref(), include),
             )
         };
         let term = self.with_attached(term, now, attached, include);
@@ -178,8 +178,8 @@ impl ShardState {
             let Some((stored, entry)) = self.load_seen_kv(&lookup)? else {
                 return Ok(None);
             };
-            let attached = value::requested_refs(&entry, &include.values);
-            let payload_ref = value::payload_ref_of(&entry, include);
+            let attached = value::requested_refs(entry.meta.as_deref(), &include.values);
+            let payload_ref = value::payload_ref_of(entry.meta.as_deref(), include);
             if attached.is_empty() && payload_ref.is_none() {
                 let mut out = Vec::new();
                 self.view(stored, &entry, &defaults)

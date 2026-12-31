@@ -78,7 +78,7 @@ impl Filled {
 }
 
 /// What the registry says of a stored pack.
-fn stored(summary: Summary) -> Stored {
+pub(super) fn stored(summary: Summary) -> Stored {
     let told = Stored {
         flows: summary.flows,
         raw_bytes: summary.raw_bytes,

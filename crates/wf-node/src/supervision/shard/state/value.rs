@@ -21,12 +21,12 @@ mod payload_ref;
 mod read;
 mod versions;
 
-pub(super) use attached::{attach, requested_refs};
+pub(super) use attached::{attach, attached_with, requested_refs};
 pub(crate) use held::Held;
 pub(super) use held::check_slot;
-pub(super) use payload_ref::payload_ref_of;
+pub(super) use payload_ref::{payload_ref_of, payload_with};
 pub(crate) use read::Unread;
-pub(super) use read::{auto_for_tag, owner_of};
+pub(super) use read::{ReadOutcome, auto_for_tag, outcome_from_bytes, owner_of};
 pub(super) use versions::{
     EncodedValueCache, ValueCache, hydrate_encoded_values, version_bytes, with_values,
 };

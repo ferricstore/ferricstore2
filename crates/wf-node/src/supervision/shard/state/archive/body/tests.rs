@@ -1,7 +1,7 @@
 //! A Flow's body in a pack has all that a read of the Flow could tell.
 
 #[cfg(test)]
-mod suite {
+pub(in super::super) mod suite {
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -16,13 +16,17 @@ mod suite {
     use crate::supervision::shard::command::RoundLog;
     use crate::supervision::shard::state::cold::form::image_parts;
 
-    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+    pub(in super::super::super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-    fn part() -> Partition {
+    pub(in super::super::super) fn part() -> Partition {
         Partition::parse(b"p")
     }
 
-    fn run(state: &mut ShardState, name: &str, entries: &[(&str, Term)]) -> TestResult<Term> {
+    pub(in super::super::super) fn run(
+        state: &mut ShardState,
+        name: &str,
+        entries: &[(&str, Term)],
+    ) -> TestResult<Term> {
         let entries = entries.iter();
         let entries = entries.map(|(key, value)| (key.as_bytes().to_vec(), value.clone()));
         let command = flow::parse(name, &Term::Map(entries.collect()))?;
@@ -30,7 +34,7 @@ mod suite {
     }
 
     /// Stores `value` for every Flow of the partition; its reference.
-    fn shared(state: &mut ShardState, value: &str) -> Vec<u8> {
+    pub(in super::super::super) fn shared(state: &mut ShardState, value: &str) -> Vec<u8> {
         let reference = keys::value_ref(&part(), 's', value.as_bytes(), 1);
         state.store_shared(part(), reference.clone(), value.into(), None);
         reference
@@ -38,7 +42,10 @@ mod suite {
 
     /// Finishes Flow `id`, which has a value and its payload by reference; the
     /// two references.
-    fn finish(state: &mut ShardState, id: &str) -> TestResult<[Vec<u8>; 2]> {
+    pub(in super::super::super) fn finish(
+        state: &mut ShardState,
+        id: &str,
+    ) -> TestResult<[Vec<u8>; 2]> {
         let document = shared(state, "a long document");
         let payload = shared(state, "what it is about");
         let refs = vec![(b"doc".to_vec(), Term::Bin(document.clone()))];
@@ -79,7 +86,10 @@ mod suite {
     }
 
     /// The image of Flow `id`, which is not on disk, and its version.
-    fn image(state: &ShardState, id: &str) -> TestResult<(u64, Vec<u8>)> {
+    pub(in super::super::super) fn image(
+        state: &ShardState,
+        id: &str,
+    ) -> TestResult<(u64, Vec<u8>)> {
         match state.aside_image(&flow_key(part(), id.into())).0 {
             Image::Here(version, image) => Ok((version, image)),
             other => Err(format!("not here: {other:?}").into()),

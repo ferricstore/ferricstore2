@@ -3,7 +3,7 @@
 //! left of packs that were begun and never stored (ADR-068).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Weak, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -36,20 +36,24 @@ const RETRY: Duration = Duration::from_secs(1);
 /// The running archiver; its owner ends it with [`Self::finish`].
 pub(in crate::composition) struct Running {
     archive: Arc<Archive>,
-    stopping: Arc<AtomicBool>,
     stop: mpsc::Sender<()>,
-    thread: JoinHandle<()>,
+    /// Its own, and those that read for clients.
+    threads: Vec<JoinHandle<()>>,
 }
 
 impl Running {
-    pub(super) fn start(router: &Arc<Router>, archive: Arc<Archive>) -> Result<Self, NodeError> {
-        let stopping = Arc::new(AtomicBool::new(false));
+    /// Starts it beside the `threads` that read for clients.
+    pub(super) fn start(
+        router: &Arc<Router>,
+        archive: Arc<Archive>,
+        mut threads: Vec<JoinHandle<()>>,
+    ) -> Result<Self, NodeError> {
         let (stop, stopped) = mpsc::channel();
         let interval = archive.config.max_wait.clamp(PAUSE, LOOK);
         let mut archiver = Archiver {
             router: Arc::downgrade(router),
             archive: Arc::clone(&archive),
-            stopping: Arc::clone(&stopping),
+            stopping: Arc::clone(archive.readers.stopping()),
             retry: RETRY.min(interval),
             backoff: Backoff::default(),
             tried: Vec::new(),
@@ -60,21 +64,23 @@ impl Running {
             snapshots::run(&stopped, interval, || archiver.turn());
         })
         .ok_or(NodeError::Thread)?;
+        threads.push(thread);
         Ok(Self {
             archive,
-            stopping,
             stop,
-            thread,
+            threads,
         })
     }
 
-    /// Ends it at once, whatever it waits for.
+    /// Ends them at once, whatever they wait for.
     pub(in crate::composition) fn finish(self) {
-        self.stopping.store(true, Ordering::Release);
+        self.archive.readers.close();
         self.archive.config.store.close();
         drop(self.stop);
-        // A runtime thread only returns; a join error has nothing to report.
-        let _joined = self.thread.join();
+        for thread in self.threads {
+            // A runtime thread only returns; a join error has nothing to report.
+            let _joined = thread.join();
+        }
     }
 }
 

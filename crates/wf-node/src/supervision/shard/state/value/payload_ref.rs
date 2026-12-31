@@ -1,7 +1,7 @@
 //! A stored value as a Flow's payload (audit gap G16): a read that returns
 //! the payload resolves the reference on this shard, or marks it missing.
 
-use wf_application::commands::flow::record::{Include, Values, payload_fields};
+use wf_application::commands::flow::record::{FlowMeta, Include, Values, payload_fields};
 use wf_application::commands::flow::term::Term;
 
 use super::super::ShardState;
@@ -14,16 +14,39 @@ const PAYLOAD_FIELDS: [&[u8]; 4] = [
 ];
 
 pub(in crate::supervision::shard::state) fn payload_ref_of(
-    entry: &super::super::Entry,
+    meta: Option<&FlowMeta>,
     include: &Include,
 ) -> Option<Vec<u8>> {
     if !include.payload {
         return None;
     }
-    entry
-        .meta
-        .as_deref()
-        .and_then(|meta| meta.payload_ref.clone())
+    meta.and_then(|meta| meta.payload_ref.clone())
+}
+
+/// `term` with the payload its Flow names by reference, or a mark that it is
+/// missing when there are no `bytes` of it.
+pub(in crate::supervision::shard::state) fn payload_with(
+    term: Term,
+    bytes: Option<&[u8]>,
+    include: &Include,
+) -> Term {
+    let Term::Map(mut fields) = term else {
+        return term;
+    };
+    fields.retain(|(name, _)| !PAYLOAD_FIELDS.contains(&name.as_slice()));
+    let resolved = match bytes {
+        Some(bytes) => payload_fields(bytes, include.max_bytes),
+        None => vec![
+            ("payload", Term::Nil),
+            ("payload_missing", Term::Bool(true)),
+        ],
+    };
+    fields.extend(
+        resolved
+            .into_iter()
+            .map(|(name, value)| (name.as_bytes().to_vec(), value)),
+    );
+    Term::Map(fields)
 }
 
 impl ShardState {
@@ -42,8 +65,9 @@ impl ShardState {
         let Some(entry) = self.hot(key) else {
             return term;
         };
-        let attached = super::requested_refs(entry, &include.values);
-        let payload_ref = payload_ref_of(entry, include);
+        let meta = entry.meta.as_deref();
+        let attached = super::requested_refs(meta, &include.values);
+        let payload_ref = payload_ref_of(meta, include);
         let term = self.with_attached(term, now, attached, include);
         self.with_payload_ref(term, now, payload_ref, include)
     }
@@ -60,22 +84,6 @@ impl ShardState {
         let Some(reference) = reference.filter(|_| include.payload) else {
             return term;
         };
-        let Term::Map(mut fields) = term else {
-            return term;
-        };
-        fields.retain(|(name, _)| !PAYLOAD_FIELDS.contains(&name.as_slice()));
-        let resolved = match self.value_bytes(now, &reference) {
-            Some(bytes) => payload_fields(&bytes, include.max_bytes),
-            None => vec![
-                ("payload", Term::Nil),
-                ("payload_missing", Term::Bool(true)),
-            ],
-        };
-        fields.extend(
-            resolved
-                .into_iter()
-                .map(|(name, value)| (name.as_bytes().to_vec(), value)),
-        );
-        Term::Map(fields)
+        payload_with(term, self.value_bytes(now, &reference).as_deref(), include)
     }
 }

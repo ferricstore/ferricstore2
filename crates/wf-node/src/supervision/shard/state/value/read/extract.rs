@@ -10,7 +10,7 @@ use wf_storage::cold::{ColdReader, Location};
 use super::super::super::Entry;
 
 /// What became of a read.
-pub(in super::super) enum ReadOutcome {
+pub(in crate::supervision::shard::state) enum ReadOutcome {
     Missing,
     /// The value is here and its file does not give it.
     Unread,
@@ -18,7 +18,10 @@ pub(in super::super) enum ReadOutcome {
     Omitted(u64),
 }
 
-pub(super) fn outcome_from_bytes(bytes: &[u8], max_bytes: u64) -> ReadOutcome {
+pub(in crate::supervision::shard::state) fn outcome_from_bytes(
+    bytes: &[u8],
+    max_bytes: u64,
+) -> ReadOutcome {
     let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     if size > max_bytes {
         ReadOutcome::Omitted(size)

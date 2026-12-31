@@ -1,6 +1,6 @@
-//! The archiver's requests to a shard (ADR-068): what waits for a pack, where
+//! The archive's requests to a shard (ADR-068): what waits for a pack, where
 //! those Flows are, the removal of those a stored pack has, and, on shard 0,
-//! which packs there are.
+//! which packs there are and whether the node shows them.
 
 use std::collections::BTreeMap;
 
@@ -12,7 +12,7 @@ use super::super::command::RoundLog;
 use super::super::state::archive::{Ends, Most, Packed, Taken, Value, Waiting};
 use super::super::state::{PackChange, ShardState, Unread};
 
-/// One request of the archiver.
+/// One request of the archiver, or of who reads packs.
 pub(crate) enum ArchiveOp {
     /// What waits here, by class.
     Waiting {
@@ -34,6 +34,9 @@ pub(crate) enum ArchiveOp {
     Remove { packed: Vec<Packed>, done: Done<()> },
     /// Changes which packs there are, on shard 0.
     Pack { change: PackChange, done: Done<()> },
+    /// Tells the node's retention once each pack stored before is shown, on
+    /// shard 0.
+    Ready { done: Done<u64> },
 }
 
 impl ArchiveOp {
@@ -42,7 +45,7 @@ impl ArchiveOp {
         match self {
             Self::Remove { packed, .. } => packed.len(),
             Self::Values { refs, .. } => refs.len(),
-            Self::Waiting { .. } | Self::Take { .. } | Self::Pack { .. } => 1,
+            Self::Waiting { .. } | Self::Take { .. } | Self::Pack { .. } | Self::Ready { .. } => 1,
         }
     }
 
@@ -51,6 +54,7 @@ impl ArchiveOp {
             Self::Waiting { done } => done(Err(error)),
             Self::Take { done, .. } => done(Err(error)),
             Self::Values { done, .. } => done(Err(error)),
+            Self::Ready { done } => done(Err(error)),
             Self::Remove { done, .. } | Self::Pack { done, .. } => done(Err(error)),
         }
     }
@@ -89,6 +93,10 @@ pub(super) fn handle(
             let (result, change) = state.change_pack(change);
             log.extend(change);
             Finish::boxed(move |durable| done(durable.and(result)))
+        }
+        ArchiveOp::Ready { done } => {
+            let retention_ms = state.retention_ms();
+            Finish::boxed(move |durable| done(durable.map(|()| retention_ms)))
         }
     }
 }

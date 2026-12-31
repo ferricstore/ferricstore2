@@ -13,9 +13,8 @@ use super::super::super::image::project::{ExtractedValue, extract_cold_value};
 use super::super::ShardState;
 use super::super::key::KeyRef;
 use super::super::records::Placed;
-pub(super) use extract::ReadOutcome;
-pub(in super::super) use extract::owner_of;
-use extract::{extract_from_entry, outcome_from_bytes, outcome_to_term, read_at};
+pub(in super::super) use extract::{ReadOutcome, outcome_from_bytes, owner_of};
+use extract::{extract_from_entry, outcome_to_term, read_at};
 
 struct PendingCold {
     slot: usize,

@@ -8,17 +8,60 @@
 //! then is not there.
 
 use wf_application::commands::queue::Partition;
+use wf_consensus::group::NEWEST;
 
-use super::super::super::command::{Reader, bin};
+use super::super::super::command::{Malformed, Reader, bin};
 use super::super::super::image;
 use super::super::cold::form;
 use super::super::retention::ended;
+use super::shown::Unshown;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// The form of a body.
 const FORM: u8 = 1;
+
+/// A body, read.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Body<'a> {
+    /// The format level its image was written at.
+    pub(super) level: u16,
+    pub(super) image: &'a [u8],
+    /// Each value and its reference.
+    pub(super) values: Vec<(&'a [u8], &'a [u8])>,
+}
+
+/// The parts of what follows the form.
+fn read(mut reader: Reader<'_>) -> Result<Body<'_>, Malformed> {
+    let level = u16::from_be_bytes(reader.array()?);
+    let image = reader.bin()?;
+    let count = u32::from_be_bytes(reader.array()?);
+    let mut values = Vec::new();
+    for _ in 0..count {
+        values.push((reader.bin()?, reader.bin()?));
+    }
+    let body = Body {
+        level,
+        image,
+        values,
+    };
+    reader.0.is_empty().then_some(body).ok_or(Malformed)
+}
+
+/// The parts of `bytes`.
+///
+/// # Errors
+/// They are no body, or one of a later release.
+pub(super) fn parts(bytes: &[u8]) -> Result<Body<'_>, Unshown> {
+    let (form, rest) = bytes.split_first().ok_or(Unshown::Damaged)?;
+    if *form != FORM {
+        return Err(Unshown::Newer);
+    }
+    let body = read(Reader(rest)).map_err(|_| Unshown::Damaged)?;
+    let newer = body.level > NEWEST;
+    if newer { Err(Unshown::Newer) } else { Ok(body) }
+}
 
 /// What a pack's index says of a Flow, and what its image only names.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -3,8 +3,11 @@
 //! them into packs and has the shards remove those a stored pack has.
 
 mod archiver;
+mod cache;
 mod job;
 mod names;
+mod readers;
+mod reads;
 mod status;
 
 use std::collections::BTreeMap;
@@ -21,8 +24,12 @@ use super::router::Router;
 use super::{NodeError, QueueNode};
 
 pub(super) use archiver::Running;
+pub(super) use reads::{get, list};
 pub use status::ArchiveStanding;
 pub(super) use status::{measured, status};
+
+use cache::Cache;
+use readers::Readers;
 
 /// Where a node keeps finished Flows, and how.
 #[derive(Clone)]
@@ -88,6 +95,10 @@ impl Standing {
 pub(crate) struct Archive {
     config: ArchiveConfig,
     standing: Mutex<Standing>,
+    /// The threads that read it for clients.
+    readers: Readers,
+    /// What they read before.
+    cache: Mutex<Cache>,
 }
 
 impl Archive {
@@ -147,14 +158,18 @@ pub(super) fn check(router: &Router, set: &PolicySet) -> Result<(), ServiceError
     Ok(())
 }
 
+fn no_archive() -> ServiceError {
+    ServiceError::rejected(
+        "ERR this node has no archive: FERRICSTORE_ARCHIVE_URL and \
+         FERRICSTORE_ARCHIVE_CLASSES set one"
+            .to_owned(),
+    )
+}
+
 /// Refuses `class` when this node does not have it.
 fn has(router: &Router, class: &[u8]) -> Result<(), ServiceError> {
     let Some(archive) = router.archive.get() else {
-        return Err(ServiceError::rejected(
-            "ERR this node has no archive: FERRICSTORE_ARCHIVE_URL and \
-             FERRICSTORE_ARCHIVE_CLASSES set one"
-                .to_owned(),
-        ));
+        return Err(no_archive());
     };
     if archive.has(class) {
         return Ok(());
@@ -168,19 +183,22 @@ fn has(router: &Router, class: &[u8]) -> Result<(), ServiceError> {
 
 impl QueueNode {
     /// Keeps finished Flows as `config` says, those whose type's policy
-    /// names a class.
+    /// names a class, and answers `FLOW.ARCHIVE.GET` and `FLOW.ARCHIVE.LIST`.
     ///
     /// # Errors
-    /// Refuses a second archive, and when its thread does not start.
+    /// Refuses a second archive, and when one of its threads does not start.
     pub fn archive_to(&mut self, config: ArchiveConfig) -> Result<(), NodeError> {
         let router = self.router.as_ref().ok_or(NodeError::Stopped)?;
+        let (readers, threads) = Readers::start().ok_or(NodeError::Thread)?;
         let archive = Arc::new(Archive {
             config,
             standing: Mutex::default(),
+            readers,
+            cache: Mutex::default(),
         });
         let twice = |_| NodeError::Archive("the node has one already".to_owned());
         router.archive.set(Arc::clone(&archive)).map_err(twice)?;
-        self.archiver = Some(Running::start(router, archive)?);
+        self.archiver = Some(Running::start(router, archive, threads)?);
         Ok(())
     }
 }

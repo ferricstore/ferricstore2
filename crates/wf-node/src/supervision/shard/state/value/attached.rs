@@ -9,15 +9,15 @@ use wf_application::commands::flow::term::Term;
 use wf_application::commands::flow::value_codec;
 use wf_application::commands::queue::{Partition, ServiceError};
 
-use super::super::{Entry, ShardState};
+use super::super::ShardState;
 use super::read::ReadOutcome;
 
 /// The attached references a read asks for by name (audit gap G9).
 pub(in crate::supervision::shard::state) fn requested_refs(
-    entry: &Entry,
+    meta: Option<&FlowMeta>,
     values: &Values,
 ) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let Some(meta) = entry.meta.as_deref() else {
+    let Some(meta) = meta else {
         return Vec::new();
     };
     meta.value_refs
@@ -53,11 +53,36 @@ pub(in crate::supervision::shard::state) fn attach(
     Ok(())
 }
 
+/// A read's `values` with the attached references it asked for that `read`
+/// gives (audit gap G9), or the sizes of those over its limit; others are left
+/// out, as Elixir leaves out references it cannot read.
+pub(in crate::supervision::shard::state) fn attached_with(
+    term: Term,
+    attached: Vec<(Vec<u8>, Vec<u8>)>,
+    include: &Include,
+    mut read: impl FnMut(&[u8], u64) -> ReadOutcome,
+) -> Term {
+    let Term::Map(mut fields) = term else {
+        return term;
+    };
+    let limit = include.value_max_bytes.unwrap_or(u64::MAX);
+    let (mut brought, mut omitted) = (Vec::new(), Vec::new());
+    for (name, reference) in attached {
+        match read(&reference, limit) {
+            ReadOutcome::Bytes(bytes) => brought.push((name, value_codec::load(&bytes))),
+            ReadOutcome::Omitted(size) => omitted.push((name, size)),
+            ReadOutcome::Missing | ReadOutcome::Unread => {}
+        }
+    }
+    add_to(&mut fields, "values", Term::Map(brought));
+    for (field, entries) in omitted_values(omitted) {
+        add_to(&mut fields, field, entries);
+    }
+    Term::Map(fields)
+}
+
 impl ShardState {
-    /// A read's `values` with the attached references it asked for that
-    /// resolve on this shard (audit gap G9), or the sizes of those over its
-    /// limit; others are left out, as Elixir leaves out references it cannot
-    /// read.
+    /// [`attached_with`] what this shard has of the references.
     pub(in crate::supervision::shard::state) fn with_attached(
         &mut self,
         term: Term,
@@ -65,23 +90,9 @@ impl ShardState {
         attached: Vec<(Vec<u8>, Vec<u8>)>,
         include: &Include,
     ) -> Term {
-        let Term::Map(mut fields) = term else {
-            return term;
-        };
-        let limit = include.value_max_bytes.unwrap_or(u64::MAX);
-        let (mut brought, mut omitted) = (Vec::new(), Vec::new());
-        for (name, reference) in attached {
-            match self.read_one(now, &reference, limit) {
-                ReadOutcome::Bytes(bytes) => brought.push((name, value_codec::load(&bytes))),
-                ReadOutcome::Omitted(size) => omitted.push((name, size)),
-                ReadOutcome::Missing | ReadOutcome::Unread => {}
-            }
-        }
-        add_to(&mut fields, "values", Term::Map(brought));
-        for (field, entries) in omitted_values(omitted) {
-            add_to(&mut fields, field, entries);
-        }
-        Term::Map(fields)
+        attached_with(term, attached, include, |reference, limit| {
+            self.read_one(now, reference, limit)
+        })
     }
 }
 

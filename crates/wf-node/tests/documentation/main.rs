@@ -11,6 +11,7 @@ mod coverage;
 mod examples;
 mod links;
 mod node;
+mod store;
 mod transcript;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
