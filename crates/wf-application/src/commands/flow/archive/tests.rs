@@ -122,6 +122,11 @@ fn a_pack_reads_back_as_it_was_stored() {
         pack("audit", Some(stored())),
         pack(&"a".repeat(32), Some(many)),
         pack("b", Some(none)),
+        // One that is being deleted, stored or not.
+        Pack {
+            given_up: true,
+            ..pack("audit", None)
+        },
     ] {
         let bytes = pack.encode();
         assert_eq!(Pack::decode(&bytes), Some(pack.clone()));

@@ -242,7 +242,9 @@ impl Archiver {
     }
 
     /// Deletes what there is of the packs that were begun and will not be
-    /// stored: its own, and those that another member began too long ago.
+    /// stored: its own, and those that another member began too long ago. The
+    /// log says first that they are given up, so that whoever began one and is
+    /// still at it cannot store it any more.
     fn delete_left(&mut self, job: &Job<'_>) -> Result<(), Ended> {
         let config = &self.archive.config;
         for (name, pack) in job.router.packs.begun() {
@@ -250,6 +252,9 @@ impl Archiver {
             let old = Duration::from_millis(since) >= config.abandoned_after;
             if !old && !self.tried.contains(&name) {
                 continue;
+            }
+            if !pack.given_up {
+                job.change(PackChange::GiveUp { name: name.clone() })?;
             }
             for object in names::of(&config.prefix, &pack.class, &name) {
                 job.going()?;

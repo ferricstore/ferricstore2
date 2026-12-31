@@ -56,6 +56,9 @@ impl ShardState {
             .is_none_or(|held| held.generation <= installed.generation);
         if newer {
             let flow_type = installed.flow_type.clone();
+            if installed.policy.archive.is_some() {
+                self.stored_at(ARCHIVE);
+            }
             self.policies.insert(flow_type.clone(), installed);
             self.has_fifo_policy = self.policies.values().any(|entry| entry.flags.has_fifo());
             let mut policies = self.policies.values();
@@ -85,6 +88,9 @@ impl ShardState {
             }
             PolicyCommand::Set(set) => match self.decide_policy(&set) {
                 Ok((installed, logged)) => {
+                    if installed.policy.archive.is_some() {
+                        self.writes_at(ARCHIVE);
+                    }
                     self.install_policy(Arc::clone(&installed));
                     let term = policy::reply(
                         &set.flow_type,

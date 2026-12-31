@@ -36,8 +36,17 @@ pub(crate) enum PackChange {
     },
     /// The store has it.
     Store { name: String, stored: Stored },
-    /// It was not stored, and what there was of it is deleted.
+    /// It will not be stored: what there is of it is about to be deleted.
+    GiveUp { name: String },
+    /// It was given up, and what there was of it is deleted.
     Forget { name: String },
+}
+
+/// There is no pack `name` that stands so.
+fn none(name: &str, stands: &str) -> ServiceError {
+    ServiceError::rejected(format!(
+        "ERR the archive has no pack {name} that was {stands}"
+    ))
 }
 
 impl ShardState {
@@ -72,14 +81,11 @@ impl ShardState {
         }
     }
 
-    /// The pack `name`, if it was begun and is not stored.
-    fn begun(&self, name: &str) -> Result<Pack, ServiceError> {
+    /// The pack `name`, if it is not stored.
+    fn unstored(&self, name: &str) -> Option<Pack> {
         let key = (Kind::Pack, name.as_bytes().to_vec());
-        let pack = self.governance.get(&key);
-        let pack = pack.and_then(|value| Pack::decode(value));
-        pack.filter(|pack| pack.stored.is_none()).ok_or_else(|| {
-            ServiceError::rejected(format!("ERR the archive has no pack {name} that was begun"))
-        })
+        let pack = Pack::decode(self.governance.get(&key)?)?;
+        pack.stored.is_none().then_some(pack)
     }
 
     /// The pack `change` makes of what there is, by its name; `None` for none.
@@ -96,15 +102,26 @@ impl ShardState {
                 Ok((name, Some(Pack::begin(&class, at))))
             }
             PackChange::Store { name, stored } => {
-                let begun = self.begun(&name)?;
+                // One that was given up may have lost an object by now.
+                let begun = self.unstored(&name).filter(|pack| !pack.given_up);
+                let begun = begun.ok_or_else(|| none(&name, "begun"))?;
                 let pack = Pack {
                     stored: Some(stored),
                     ..begun
                 };
                 Ok((name, Some(pack)))
             }
+            PackChange::GiveUp { name } => {
+                let begun = self.unstored(&name).ok_or_else(|| none(&name, "begun"))?;
+                let pack = Pack {
+                    given_up: true,
+                    ..begun
+                };
+                Ok((name, Some(pack)))
+            }
             PackChange::Forget { name } => {
-                self.begun(&name)?;
+                let given_up = self.unstored(&name).filter(|pack| pack.given_up);
+                given_up.ok_or_else(|| none(&name, "given up"))?;
                 Ok((name, None))
             }
         }

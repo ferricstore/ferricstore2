@@ -18,6 +18,11 @@ const NAMED_BYTES: usize = 1_024;
 /// The form of a record. An older release leaves one it does not know out.
 const FORM: u8 = 1;
 
+/// How a pack stands, as its record says it.
+const BEGUN: u8 = 0;
+const STORED: u8 = 1;
+const GIVEN_UP: u8 = 2;
+
 /// A pack.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pack {
@@ -27,6 +32,8 @@ pub struct Pack {
     pub begun_at_ms: u64,
     /// What it has, once the store has it.
     pub stored: Option<Stored>,
+    /// Whether it will never be stored: what there is of it is being deleted.
+    pub given_up: bool,
 }
 
 /// What a stored pack has.
@@ -123,6 +130,7 @@ impl Pack {
             class: class.to_owned(),
             begun_at_ms: now,
             stored: None,
+            given_up: false,
         }
     }
 
@@ -134,10 +142,10 @@ impl Pack {
         out.extend_from_slice(class);
         out.extend_from_slice(&self.begun_at_ms.to_be_bytes());
         let Some(stored) = &self.stored else {
-            out.push(0);
+            out.push(if self.given_up { GIVEN_UP } else { BEGUN });
             return out;
         };
-        out.push(1);
+        out.push(STORED);
         let (first, last) = stored.finished_ms;
         for number in [
             stored.flows,
@@ -172,15 +180,17 @@ impl Pack {
         let length = usize::from(read.byte()?);
         let class = String::from_utf8(read.take(length)?.to_vec()).ok()?;
         let begun_at_ms = read.number()?;
-        let stored = match read.byte()? {
-            0 => None,
-            1 => Some(read.stored()?),
+        let state = read.byte()?;
+        let stored = match state {
+            BEGUN | GIVEN_UP => None,
+            STORED => Some(read.stored()?),
             _ => return None,
         };
         read.0.is_empty().then_some(Self {
             class,
             begun_at_ms,
             stored,
+            given_up: state == GIVEN_UP,
         })
     }
 }

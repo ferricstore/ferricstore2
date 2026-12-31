@@ -13,6 +13,7 @@ use wf_application::commands::flow::governance::limit::{
 use wf_application::commands::flow::governance::policy::RUNNING_SCOPES;
 use wf_application::commands::flow::governance::{Change, Command, Kind, Listed};
 use wf_application::commands::queue::{Partition, ServiceError};
+use wf_consensus::group::ARCHIVE;
 use wf_domain::workflow::Outcome;
 
 use super::super::command::{Logged, RoundLog};
@@ -301,6 +302,7 @@ impl ShardState {
         if key.0 == Kind::User {
             self.show_user(&key.1, value.as_deref());
         } else if key.0 == Kind::Pack {
+            self.stored_at(ARCHIVE);
             self.show_pack(&key.1, value.as_deref());
         } else if key.0 == Kind::Limit {
             self.limit_owners.remove(&key.1);

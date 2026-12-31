@@ -8,9 +8,11 @@ mod suite {
     use wf_application::commands::flow::archive::pack::{Pack, Stored};
     use wf_application::commands::flow::governance::Kind;
     use wf_application::commands::flow::policy::{FlowPolicy, Installed};
+    use wf_application::commands::flow::{FlowCommand, Term, parse};
     use wf_application::commands::queue::ServiceError;
     use wf_consensus::group::{ARCHIVE, OLDEST};
 
+    use super::super::super::PolicyCommand;
     use super::super::super::export::tests::suite::{parts_of, shard};
     use super::super::{PackChange, ShardState};
     use crate::supervision::packs::Packs;
@@ -50,6 +52,12 @@ mod suite {
         PackChange::Store {
             name: name.to_owned(),
             stored: stored(),
+        }
+    }
+
+    fn give_up(name: &str) -> PackChange {
+        PackChange::GiveUp {
+            name: name.to_owned(),
         }
     }
 
@@ -97,9 +105,11 @@ mod suite {
             (seen.begun(), seen.totals())
         );
 
-        let (reply, logged) = leader.change_pack(forget(B));
-        reply?;
-        other.apply(&logged.ok_or("not logged")?)?;
+        for change in [give_up(B), forget(B)] {
+            let (reply, logged) = leader.change_pack(change);
+            reply?;
+            other.apply(&logged.ok_or("not logged")?)?;
+        }
         for packs in [&seen, &again] {
             assert_eq!(packs.begun(), []);
         }
@@ -163,8 +173,34 @@ mod suite {
         state.change_pack(store(A)).0?;
         assert_eq!(says(state.change_pack(store(A))), gone);
         // The Flows in it may be nowhere else.
-        assert_eq!(says(state.change_pack(forget(A))), gone);
+        assert_eq!(says(state.change_pack(give_up(A))), gone);
+        assert_eq!(
+            says(state.change_pack(forget(A))),
+            format!("ERR the archive has no pack {A} that was given up")
+        );
         assert_eq!(seen.totals().get("audit").map(|audit| audit.packs), Some(1));
+        Ok(())
+    }
+
+    /// Its objects are deleted next, and whoever began it may still be at it: a
+    /// member that led before and leads again.
+    #[test]
+    fn a_pack_that_was_given_up_is_never_stored() -> TestResult {
+        let (mut state, seen) = member()?;
+        state.change_pack(begin(A)).0?;
+        // Its objects may be there until it is given up.
+        let gone = format!("ERR the archive has no pack {A} that was given up");
+        assert_eq!(says(state.change_pack(forget(A))), gone);
+        state.change_pack(give_up(A)).0?;
+        assert_eq!(
+            says(state.change_pack(store(A))),
+            format!("ERR the archive has no pack {A} that was begun")
+        );
+        // A leader that ended before it was done with it does so once more.
+        state.change_pack(give_up(A)).0?;
+        assert_eq!(seen.begun().len(), 1);
+        state.change_pack(forget(A)).0?;
+        assert_eq!(seen.begun(), []);
         Ok(())
     }
 
@@ -195,6 +231,52 @@ mod suite {
         let mut again = shard()?;
         again.restore_governance(kind, name, Some(value.to_vec()))?;
         again.keep_packs(Arc::default());
+        assert_eq!(again.stored_level(), ARCHIVE);
+        Ok(())
+    }
+
+    /// A member's log and snapshot restored as a node of its own: what comes
+    /// from there is of that level too.
+    #[test]
+    fn what_a_log_brings_is_of_its_level() -> TestResult {
+        let (mut leader, _) = member()?;
+        let (_, logged) = leader.change_pack(begin(A));
+        let mut again = shard()?;
+        again.apply(&logged.ok_or("not logged")?)?;
+        assert_eq!(again.stored_level(), ARCHIVE);
+        Ok(())
+    }
+
+    /// A release before the level would take the policy without its class, and
+    /// remove the Flows that are to be kept.
+    #[test]
+    fn a_policy_with_a_class_is_of_the_level_too() -> TestResult {
+        let mut state = shard()?;
+        let set = |entries: Vec<(&str, Term)>| {
+            let entries = entries.into_iter();
+            let entries = entries.map(|(key, value)| (key.as_bytes().to_vec(), value));
+            parse("FLOW.POLICY.SET", &Term::Map(entries.collect()))
+        };
+        let plain = set(vec![("type", Term::text("t"))])?;
+        let class = set(vec![
+            ("type", Term::text("t")),
+            ("archive", Term::text("audit")),
+        ])?;
+        let mut logs = Vec::new();
+        for (command, level) in [(plain, None), (class, Some(ARCHIVE))] {
+            let FlowCommand::PolicySet(set) = command else {
+                return Err("another command".into());
+            };
+            let (reply, logged) = state.policy_command(PolicyCommand::Set(set));
+            reply?;
+            logs.push(logged.ok_or("not logged")?);
+            assert_eq!(state.take_level_note(), level.map(Logged::Level));
+            assert_eq!(state.stored_level() >= ARCHIVE, level.is_some());
+        }
+        let mut again = shard()?;
+        for logged in &logs {
+            again.apply(logged)?;
+        }
         assert_eq!(again.stored_level(), ARCHIVE);
         Ok(())
     }
