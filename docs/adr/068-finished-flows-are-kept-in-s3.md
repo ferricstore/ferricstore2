@@ -1,0 +1,165 @@
+# ADR-068: Finished Flows are kept in S3 after their retention
+
+Status: accepted (2026-12-31), built in steps (see "Steps"). The user approved the six decisions of
+[the design note](../notes/s3-archive-design.md) on 10 Dec and asked for the build on 31 Dec ("do all of those").
+Design and review are solo; the user has another agent review the code before it is merged.
+
+## Context
+
+A finished Flow is removed when its retention ends, and is gone. Kept longer, it costs about 300 bytes of memory and its
+image on disk, on every member. The note says what an archive would bring, what others do and what it costs. This record
+says what is built, what the code and the measurements changed, and how it is safe.
+
+What the code gives, at `3ca86172`:
+
+- **A finished Flow's image stands almost alone.** Its cold file has the record, the history and every value that was replaced
+  (ADR-016). Only values it was given by reference are elsewhere: another Flow's, or shared ones.
+- **The shard's sweep is the one place that removes for age.** It takes the first of a list ordered by removal time and logs `Expire`.
+- **Small records for the whole node exist**: users are kept as governance records on shard 0, in the log, in snapshots and in backups.
+- **A fork's arms have a type of their own** with a copy of the source's policy (ADR-035).
+
+## Measured
+
+15,500 finished Flows of four kinds made by a real node, their real images, macOS (Apple M4 Max), zstd 1.5.7:
+
+| | One Flow at a time | 16 KiB blocks | 64 KiB blocks | 256 KiB blocks |
+|---|---|---|---|---|
+| All four mixed, as they came, level 3 | 1.7 times | 3.8 times | 4.4 times | 4.7 times |
+
+In 64 KiB blocks at level 3 the kinds alone come to 2.6 times (pages of prose) up to 9.4 times (mails). Sorting
+by type or partition first does not help (4.2 times). Level 9 saves 5 to 8% more for about five times the CPU. Level 3 takes
+about 700 MB/s of one core. So: **64 KiB blocks, level 3, in the order they come.**
+
+## Decision
+
+**What is kept**
+
+1. **A type's policy names a class: `archive: "audit"`** (`FLOW.POLICY.SET t ARCHIVE audit`; `ARCHIVE NONE` takes it away).
+   It is read when a Flow's retention ends, so it holds for Flows that exist already. No class, no archive. The node has the classes in
+   `FERRICSTORE_ARCHIVE_CLASSES`; a name it does not have is refused. A class is a prefix in the bucket, for
+   which the operator sets storage class and expiry.
+2. **A fork's arms are not archived**: the copy of the policy leaves the class out.
+3. **Everything a `FLOW.GET` and a `FLOW.HISTORY` could tell** the moment before goes in: the image, and the bytes of the
+   values it has by reference. A value that was gone by then is missing there too.
+
+**How it gets there**
+
+4. **The shard sets due Flows of such a type aside** in place of removing them. They stay as they are, in memory and on disk, and can still be
+   read. Only the leader does; a follower does not know of it, and a new leader sets them aside again.
+   `FLOW.RETENTION_CLEANUP` leaves them and counts them.
+5. **One thread on the leader, the archiver, packs them**, one pack per class over all shards, closed at 64 MiB of images or when the
+   oldest has waited an hour (`FERRICSTORE_ARCHIVE_MAX_WAIT_MS`). It reads the cold files itself, so a shard only tells
+   where they are.
+6. **A pack is two objects**, `<prefix>/<class>/<yyyy>/<mm>/<dd>/<uuidv7>.fpk` with the Flows and the same name with `.fpi` with its index: where each Flow is,
+   its key, type, state and times, and a bloom filter of the keys, 10 bits each. Each is one PUT, so there is no unfinished multipart upload. Every block
+   has a checksum. A pack can be read without this node's data, and the index can be made again from the pack.
+7. **Three steps in the log, and no Flow goes before the third**:
+   1. the pack's name, as *begun*, before its first byte is sent;
+   2. the pack as *stored*, with its counts and times, once both objects are there;
+   3. each shard's `Expire` of the Flows in it that are still what was read: same place on disk, same removal time.
+
+   A Flow that changed meanwhile stays and goes into a later pack.
+8. **What a crash leaves.** Before step 2: objects whose name is in the log as begun. The leader deletes them once they are older
+   than an upload may take, then their name. Between 2 and 3: Flows that are in a pack and still here. They are
+   packed once more; a read takes the newest. Nothing is lost at any point, and the bucket is never listed.
+9. **While the store cannot be reached, Flows wait** and use memory and disk as before their retention ended. The guards for
+   both (ADR-054, ADR-057) bound it, as for anything else. `FLOW.ARCHIVE.STATUS` tells how many wait, since when, and the last error; the log warns.
+
+**Which packs there are**
+
+10. **The registry is one record per pack on shard 0**, a governance record of a new kind: about 200 bytes. It is in the log, in snapshots and in backups. An older release cannot read the
+    kind, so it needs **format level 5** (ADR-047), as does the policy's key.
+11. **No list of every Flow on a member.** A read asks the filters of the packs, newest first, then the index of
+    those that may have it, then one block. Filters and indexes read once are kept in memory, 64 MiB at most.
+
+**Pulling back**
+
+12. **`FLOW.ARCHIVE.GET id [PARTITION p] [FROM ms] [TO ms] [HISTORY n]`** answers as `FLOW.GET` does, with the values, the class and the pack. nil when no
+    pack has it. The times are those of finishing, and only make the search shorter.
+13. **`FLOW.ARCHIVE.LIST type [PARTITION p] [STATE s] [FROM ms] [TO ms] [LIMIT n] [CURSOR c]`** tells ids, states and times from the indexes alone, newest pack
+    first. It works when the packs themselves are in a class that must be thawed.
+14. **`FLOW.ARCHIVE.STATUS`**: packs, Flows and bytes by class, what waits, the last error.
+15. **`FLOW.ARCHIVE.RESTORE id [PARTITION p] [RETENTION_TTL_MS ms]`** makes it a finished Flow again, as it was, for that long. It is refused
+    when the id is taken. Nothing fires: no parent is told and no event is added.
+16. **`FLOW.ARCHIVE.ERASE id [PARTITION p]`** takes one Flow out of every pack that has it, by writing those again without it.
+17. **`FLOW.GET` never looks in the archive**, so it never waits for S3.
+18. Any member that has the store's settings answers GET, LIST and STATUS. The reads run on their own few threads; 64 may wait, the next is told to come back.
+19. **Rights**: as `FLOW.GET` on the Flow's partition, and for a login of some types the type found there. `RESTORE` as a create. `ERASE` needs `+@admin`.
+
+**The store**
+
+20. **The library is `object_store`** with `aws-base` and `ring`, without its own HTTP client, which would bring a second one, a second
+    TLS provider and CMake. The HTTP client is hyper with the node's own rustls, on the archive's own small runtime. See "Dependencies".
+21. **A new crate, `wf-archive`**, has it, `zstd` and the pack's form. `wf-node` has the archiver and the reads. A port in `wf-ports` is between them, so all tests of the
+    node run on a store in memory that can be told to fail.
+22. **Settings**: `FERRICSTORE_ARCHIVE_URL` (`s3://bucket/prefix`), the two above, and the `AWS_*` variables for region, keys, roles and endpoint. A node with classes
+    and no store, or the other way round, does not start. Keys are never logged.
+
+## Dependencies
+
+The node's Linux build gets 54 more crates, three of them for zstd; 25 are new to the lock file, the others were in it for tools. All pass
+the policy but two things, each written down in `deny.toml`:
+
+- **chrono is unmaintained** (RUSTSEC-2026-0543, Sep 2026; no fault is known). `object_store` has it in its API and goes over to jiff in its next breaking
+  release ([issue 909](https://github.com/apache/arrow-rs-object-store/issues/909)). Here it reads the store's dates and when credentials end, both from
+  the store and over TLS. This is the first advisory that is ignored, for this one crate, and an update of `object_store` ends it.
+- **BSD-2-Clause** is a new licence, of a part of zstd. It is permissive, as BSD-3-Clause is.
+
+The other way was a client of our own: a signature is 200 lines, and then come roles for pods and tasks, instance credentials and
+their renewal, each to be kept right for years. That is the larger risk.
+
+## What differs from the note
+
+| The note | Here | Why |
+|---|---|---|
+| A cluster id in each name, and a marker object | Neither | Names are UUIDv7 and never meet. A node deletes only what its own log names. |
+| Each shard logs the entries of its Flows in a pack | Only `Expire` | The index object has them. The log would carry each key twice. |
+| Filters and indexes kept on disk | In memory | A year of hourly packs is a few MB of filters. On disk only when somebody has more than fits. |
+| Creates of archived types are refused past a set backlog | The memory and disk guards | They bound the same thing, and know the machine. |
+| The node reads the bucket's lifecycle rules and warns | The guide says what to set | The library has no such call. |
+
+## Rejected
+
+- *One object per Flow.* $13,000 a month at 1,000 Flows/s for the writes alone.
+- *Our own S3 client.* Signing is small; roles, instance credentials and their renewal are not.
+- *Every member uploads its own.* Three times the cost, and three truths.
+- *Take the Flows out of memory while they wait*, by a list on disk. They wait an hour at most when the store is well.
+- *The archive by an export outside the node.* It cannot know that a Flow it read did not change before it was removed.
+
+## Review (solo, before the code)
+
+- **What does it cost those who do not use it?** The sweep asks once whether any type has a class. Nothing else runs.
+- **Can a Flow be lost?** It goes only by `Expire` after the pack is committed as stored, and both objects were
+  answered for with the store's checksum by then. The operator can lose it: by an expiry rule in the bucket, or by deleting there.
+- **Can the wrong Flow go?** `Expire` names those whose place on disk and removal time are what the archiver read. An id that finished again has others.
+- **A leader that is cut off and goes on uploading** cannot commit step 2. What it uploads after the new leader deleted the begun name stays as an orphan. An upload is
+  given up after 10 minutes and the new leader deletes after 30, so that needs a PUT that lands 20 minutes late.
+- **A commit whose answer is lost** (the leader changed) is neither done nor failed. The archiver leaves the objects as they are; the next leader finds the name begun or stored.
+- **A copy of a cluster made from a backup** has the original's names. If it is used beside the original, on the same bucket, a pack that was begun in the backup is stored in the original and would be
+  deleted by the copy. So the copy gets a prefix of its own, and a node deletes only below its own prefix. The backup guide says so.
+- **An image form becomes a form for years.** A pack says which format level wrote it, and one stored pack is kept in the tests as a file, so a release that no longer reads it fails.
+- **A pack with a bad byte** fails its block's checksum: the Flows of that block are told as unreadable, the others are read.
+- **Memory**: one pack being built (at most 64 MiB and one Flow), 64 MiB of filters and indexes, one block per read.
+- **Personal data**: a Flow erased is also in a pack that was begun and not finished. Those are deleted by name, which is why they are in the log.
+
+## Steps
+
+Each with its tests first, and reviewed:
+
+1. The pack's form and the store (`wf-archive`, the port).
+2. Level 5: the policy's key, setting aside, the archiver, the registry, `STATUS`, settings.
+3. `GET` and `LIST`.
+4. `RESTORE`.
+5. `ERASE`.
+6. The guide with the bucket's rules, and what the SDKs need.
+
+Nothing is told to clients (`flow_archive` in the handshake) before step 3.
+
+## Checked
+
+**Step 1**, 31 Dec 2026, macOS (Apple M4 Max). The tests were drafted with the code and run first against functions that did nothing: 18 of 18 failed. Two more failed on the
+code itself: `object_store` deletes many objects by one request that not every store knows, so it is told not to; and a bucket that is not there looked like a missing
+object, which for a delete would have meant "done". Two tests over TLS came after the code. With all: 22, and three examples.
+
+Once by hand against a real MinIO, which compares signatures: 64 MB written in 0.25 s and read in 0.29 s, parts read, objects deleted twice, and a missing bucket and
+a wrong key each told as what they are.
