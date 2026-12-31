@@ -78,21 +78,36 @@ about 700 MB/s of one core. So: **64 KiB blocks, level 3, in the order they come
 
 10. **The registry is one record per pack on shard 0**, a governance record of a new kind: about 200 bytes. It is in the log, in snapshots and in backups. An older release cannot read the
     kind, so it needs **format level 5** (ADR-047), as does the policy's key.
-11. **No list of every Flow on a member.** A read asks the filters of the packs, newest first, then the index of
-    those that may have it, then one block. Filters and indexes read once are kept in memory, 64 MiB at most.
+11. **No list of every Flow on a member.** A read asks the filters of the packs, newest first and 64 at a time, then the index of
+    those that may have it, then one block. Filters and indexes read once are kept in memory, 32 MiB of each at most, apart, so that a list does not push the filters out.
+    A pack whose index is gone from the bucket is not asked for again for ten minutes.
 
 **Pulling back**
 
-12. **`FLOW.ARCHIVE.GET id [PARTITION p] [FROM ms] [TO ms] [HISTORY n]`** answers as `FLOW.GET` does, with the values, the class and the pack. nil when no
-    pack has it. The times are those of finishing, and only make the search shorter.
+12. **`FLOW.ARCHIVE.GET id [PARTITION p] [FROM ms] [TO ms] [HISTORY n] [MAXBYTES n]`** answers as `FLOW.GET` with the payload and every value did, and
+    adds the class, the pack and, when asked for, the last `n` events. The times are those of finishing: they make the search shorter, and find an earlier Flow of an id that was used again.
+    **nil means that no pack has it**, and is said only when every pack that may have it could be asked. So:
+
+    | What the node finds | What it answers |
+    |---|---|
+    | No object, as after a rule of the bucket | as if the pack did not have the Flow |
+    | The Flow, in an object that is frozen or damaged | an error that names the object |
+    | No Flow, and packs whose index is frozen or damaged | an error that says how many, and the first |
+    | The Flow, and newer packs that cannot be read | the Flow, with those packs in `unreadable` |
+    | No answer from the store | an error, whatever was found before that pack was reached |
+
 13. **`FLOW.ARCHIVE.LIST type [PARTITION p] [STATE s] [FROM ms] [TO ms] [LIMIT n] [CURSOR c]`** tells ids, states and times from the indexes alone, newest pack
-    first. It works when the packs themselves are in a class that must be thawed.
+    first and in each the Flow that finished last first. It works when the packs themselves are in a class that must be thawed, and says which indexes it could not read. One answer looks into 64 packs or for 5 seconds.
+    The cursor is a pack's name and how many of its Flows were told, so packs that come meanwhile change nothing. A Flow that is in two packs (decision 7) is told twice: to leave one out
+    the node would have to remember what it told.
 14. **`FLOW.ARCHIVE.STATUS`**: packs, Flows and bytes by class, what waits, the last error.
 15. **`FLOW.ARCHIVE.RESTORE id [PARTITION p] [RETENTION_TTL_MS ms]`** makes it a finished Flow again, as it was, for that long. It is refused
     when the id is taken. Nothing fires: no parent is told and no event is added.
 16. **`FLOW.ARCHIVE.ERASE id [PARTITION p]`** takes one Flow out of every pack that has it, by writing those again without it.
 17. **`FLOW.GET` never looks in the archive**, so it never waits for S3.
-18. Any member that has the store's settings answers GET and LIST. STATUS is the leader's, for only it knows what waits. The reads run on their own few threads; 64 may wait, the next is told to come back.
+18. Any member that has the store's settings answers GET and LIST. STATUS is the leader's, for only it knows what waits. The reads run on
+    four threads of their own; 64 may wait, for 10 seconds, and the next is told to come back. One search ends after about 20 seconds. **Before it looks, shard 0 says that every change of a pack
+    before it is shown**, on a follower once it applied what the leader had committed, so a Flow is never told as neither here nor there to who asks one after the other.
 19. **Rights**: as `FLOW.GET` on the Flow's partition, and for a login of some types the type found there. `RESTORE` as a create. `ERASE` needs `+@admin`.
 
 **The store**
@@ -151,7 +166,7 @@ their renewal, each to be kept right for years. That is the larger risk.
   deleted by the copy. So the copy gets a prefix of its own, and a node deletes only below its own prefix. The backup guide says so.
 - **An image form becomes a form for years.** A pack says which format level wrote it, and one stored pack is kept in the tests as a file, so a release that no longer reads it fails.
 - **A pack with a bad byte** fails its block's checksum: the Flows of that block are told as unreadable, the others are read.
-- **Memory**: one pack being built (at most 64 MiB and one Flow), 64 MiB of filters and indexes, one block per read. A Flow that waits takes what it took before.
+- **Memory**: one pack being built (at most 64 MiB and one Flow), 64 MiB of filters and indexes, and for each of four reads 64 filters or 4 MiB of indexes as they are stored, and one block. A Flow that waits takes what it took before.
 - **Snapshots while Flows wait** name each cold Flow that went after the first of those that wait was due (28 bytes), since its place in the order of removal no longer
   says that it is gone. With the store away for a day at 100 other Flows/s that is 240 MB in a snapshot; the alert is for well before that.
 - **A value shared by many Flows** is in the pack once for each of them. In one block it compresses to almost nothing; over blocks it is repeated. A list of shared
@@ -169,7 +184,7 @@ Each with its tests first, and reviewed:
 5. `ERASE`.
 6. The guide with the bucket's rules, and what the SDKs need.
 
-Nothing is told to clients (`flow_archive` in the handshake) before step 3.
+Clients are told of it (`flow_archive` in the handshake) since step 3. Older nodes do not know the commands, so in a group that is being upgraded a client may get an error from one.
 
 ## Checked
 
@@ -212,3 +227,19 @@ By hand, a release build with 16 shards beside a real MinIO in a container, on a
 | Creates by four other clients, before and meanwhile | median 5.3 and 5.3 ms, 99% within 19 and 54 ms, longest 231 and 248 ms |
 | The store frozen for 70 s while a pack was sent | the pack was stored once it went on. `last_error` told nothing by then, which is why the alert looks at the wait too |
 | The node killed four times at the moment a pack was begun, 60,000 Flows | all 60,000 in packs, none left on the node, two objects for each pack |
+
+**Step 3**, 31 Dec 2026, macOS (Apple M4 Max). Tests first: what a client is told of a body (6), the commands (their tests failed before the parser had them), 15 tests of a node with a store in memory
+that fails, waits, freezes and loses objects, all failing with `ERR flow store unavailable` before the code, the capability, and a question that waited too long. With or after the code: the cache, more
+than 64 packs, and a login of some types. The examples of the guide run against a node with a small server that speaks as S3 does.
+
+By hand, the same release build and MinIO as above, 200,000 Flows of 3 KB in 11 packs:
+
+| | |
+|---|---|
+| The first read, nothing in memory | 14 ms, three reads of the store |
+| 300 reads one after the other | median 0.8 ms, 99% within 3.6 ms |
+| 16 clients at once | 3,900 reads a second, median 3.4 ms, 99% within 14.7 ms |
+| A Flow that is nowhere | 0.2 ms: the filters are in memory |
+| The 2,064 Flows of one partition of 97 | 3 answers, 2 ms each; none is missing |
+
+The store was on the same machine; from S3 each of the reads takes tens of milliseconds more.

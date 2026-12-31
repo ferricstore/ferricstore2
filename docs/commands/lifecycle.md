@@ -191,7 +191,8 @@ FLOW.GET <id> [PARTITION <key>] [PAYLOAD [MAXBYTES <n>] | NOPAYLOAD | FULL] [VAL
 | `VALUE_MAX_BYTES` | `value_max_bytes` | Leave out a named value larger than this, and say its size. | no limit |
 
 **Answer:** the Flow, or `null` when there is none (or its
-[retention](policies.md) is over).
+[retention](policies.md) is over). One that is kept for longer is read with
+[`FLOW.ARCHIVE.GET`](archive.md#flowarchiveget).
 
 ```fs
 > ["FLOW.GET", "order-1"]

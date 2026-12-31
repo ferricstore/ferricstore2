@@ -9,10 +9,9 @@ them go. An operator [sets the bucket and the classes](../../deploy/README.md#fi
 | To | Use |
 |---|---|
 | keep the finished Flows of a type | [`FLOW.POLICY.SET`](policies.md#flowpolicyset) with `ARCHIVE` |
-| see what is kept and what waits | [`FLOW.ARCHIVE.STATUS`](#flowarchivestatus) |
-
-This version writes packs and tells of them. It has no command yet that reads a
-Flow back.
+| read one that is kept | [`FLOW.ARCHIVE.GET`](#flowarchiveget) |
+| see which Flows are kept | [`FLOW.ARCHIVE.LIST`](#flowarchivelist) |
+| see how much is kept and what waits | [`FLOW.ARCHIVE.STATUS`](#flowarchivestatus) |
 
 How it goes:
 
@@ -20,13 +19,115 @@ How it goes:
   operator set another time, and they are written together. Until then it can be
   read as before.
 - **Once it is in the bucket**, it is gone from the node: `FLOW.GET` answers
-  `null` and its id is free.
+  `null` and its id is free. `FLOW.GET` never looks in the archive, so it is always
+  quick; ask `FLOW.ARCHIVE.GET` for what may be older.
 - **A Flow is never lost between the two.** It goes only after the store has
   confirmed the pack. While the store cannot be reached, Flows wait on the node.
 - **The policy is read when the retention ends.** Naming a class today keeps the
   Flows that are there already.
 - **A [fork's copies](forks.md) are not kept**: they take the type's policy without
   the class.
+
+## FLOW.ARCHIVE.GET
+
+Reads one Flow of the archive. Use it to show what is older than its retention,
+such as last year's order.
+
+```text
+FLOW.ARCHIVE.GET <id> [PARTITION <key>] [FROM <ms>] [TO <ms>] [HISTORY <n>] [MAXBYTES <n>]
+```
+
+| Option | Typed name | What it does | Default |
+|---|---|---|---|
+| `PARTITION` | `partition_key` | The partition it was made with. A Flow made with one is not found without it. | none |
+| `FROM`, `TO` | `from_ms`, `to_ms` | It finished between these times, both included. | any time |
+| `HISTORY` | `history` | Send this many of its events, the last ones, up to 10,000. | 0 |
+| `MAXBYTES` | `max_bytes` | Leave out a payload, result, error or value larger than this, and say its size. | no limit |
+
+**Answer:** the Flow as [`FLOW.GET`](lifecycle.md#flowget) told it with its
+payload and all its values, and two fields more: `history` when you ask for it, and
+`archive` with the `class` and the `pack` it is in. `null` when no pack has it; one
+that still waits for its pack is read with `FLOW.GET`.
+
+- **An id that was used again** is in the archive once for each time. You get the
+  last one; `TO` finds one before it.
+- **It takes as long as the bucket does**, usually three small reads. `FROM` and `TO` make a
+  search over years of packs shorter. It gives up after 20 seconds.
+- **`unreadable` in `archive`** names packs that are damaged and may have a later Flow
+  of this id. It is empty when all is well.
+- **What cannot be told is an error, never `null`:** the bucket does not answer, the
+  Flow has to be thawed first, or a pack that may have it is damaged. A Flow that a
+  rule of the bucket deleted is `null`.
+- **An answer has at most 64 MiB**, as everywhere. Use `MAXBYTES` for Flows with more.
+- Four reads run at a time on a node and 64 wait; one more is answered `busy`.
+
+It needs the right to `FLOW.GET` on the partition, or on every key without one, and
+a [temporary login](server.md#temporary-logins) with a `TYPE` reads Flows of that
+type. Every member of a group answers.
+
+```fs
+> ["FLOW.POLICY.SET", "invoice", "ARCHIVE", "audit"]
+{"type": "invoice", "generation": 1, "archive": "audit", ...}
+> {"command": "FLOW.RUN_STEPS_MANY", "opcode": 548,
+   "payload": {"type": "invoice", "worker": "billing", "states": ["draft", "sent"],
+               "payload": "3 books", "result": "paid", "retention_ttl_ms": 1,
+               "items": [{"id": "invoice-7", "partition_key": "acme"}]}}
+"OK"
+# wait 1000 ms: its retention ends, and it goes to the bucket
+> ["FLOW.GET", "invoice-7", "PARTITION", "acme"]
+null
+> ["FLOW.ARCHIVE.GET", "invoice-7", "PARTITION", "acme", "HISTORY", 1]
+{"id": "invoice-7", "partition_key": "acme", "type": "invoice", "state": "completed",
+ "payload": "3 books", "result": "paid", "updated_at_ms": 1798149437993,
+ "history": [["1798149437993-3", {"event": "completed", "state": "completed", ...}]],
+ "archive": {"class": "audit", "pack": "01a2c9ff-03c6-7d45-8cef-054731c16be8", "unreadable": []},
+ ...}
+> ["FLOW.ARCHIVE.GET", "invoice-8", "PARTITION", "acme"]
+null
+```
+
+## FLOW.ARCHIVE.LIST
+
+Lists the Flows of a type in the archive, the newest pack first and in each the
+Flow first that finished last. Use it to find an id, or to go through all there
+is. It reads the packs' indexes alone, so it also works while the Flows themselves
+are in a storage class that has to be thawed.
+
+```text
+FLOW.ARCHIVE.LIST <type> [PARTITION <key>] [STATE <state>] [FROM <ms>] [TO <ms>] [LIMIT <n>] [CURSOR <cursor>]
+```
+
+| Option | Typed name | What it does | Default |
+|---|---|---|---|
+| `PARTITION` | `partition_key` | Only Flows of this partition. | all |
+| `STATE` | `state` | Only those that finished in this state: `completed`, `failed`, `cancelled` or one of your own. | all |
+| `FROM`, `TO` | `from_ms`, `to_ms` | Only those that finished between these times, both included. | any time |
+| `LIMIT` | `limit` | At most this many, up to 1,000. | 100 |
+| `CURSOR` | `cursor` | Go on where the answer with this cursor ended. | the start |
+
+**Answer:** `flows`, each with `id`, `partition_key`, `type`, `state`,
+`created_at_ms`, `finished_at_ms`, `version`, `class` and `pack`; `cursor`, `null`
+once that is all; and `unreadable`, the packs that cannot be read and `why`.
+
+- **Go on until `cursor` is `null`.** An answer may have fewer Flows than `LIMIT`, or
+  none, and a cursor: a list looks into 64 packs at a time.
+- **A Flow may be listed twice**, with the same `id` and `version`, when it changed its
+  place on the node while a pack was made. Both are the same.
+- **What a rule of the bucket deleted** is listed until the rule deletes the index too.
+
+It needs the right to `FLOW.QUERY` on the partition, or on every key without one,
+and a temporary login with a `TYPE` lists that type. Every member of a group answers.
+
+```fs
+> ["FLOW.ARCHIVE.LIST", "invoice", "PARTITION", "acme", "LIMIT", 10]
+{"flows": [
+   {"id": "invoice-7", "partition_key": "acme", "type": "invoice", "state": "completed",
+    "created_at_ms": 1798149437993, "finished_at_ms": 1798149437993, "version": 3,
+    "class": "audit", "pack": "01a2c9ff-03c6-7d45-8cef-054731c16be8"}],
+ "cursor": null, "unreadable": []}
+> ["FLOW.ARCHIVE.LIST", "invoice", "STATE", "failed"]
+{"flows": [], "cursor": null, "unreadable": []}
+```
 
 ## FLOW.ARCHIVE.STATUS
 
@@ -56,12 +157,10 @@ It needs the right to `FLOW.INFO` on every key, since it tells of all types. A
 the leader answers.
 
 ```fs
-> ["FLOW.POLICY.SET", "invoice", "ARCHIVE", "audit"]
-{"type": "invoice", "generation": 1, "archive": "audit", ...}
 > ["FLOW.ARCHIVE.STATUS"]
 {"configured": true, "last_error": null, "last_error_at_ms": null,
  "classes": [
-   {"class": "audit", "packs": 0, "flows": 0, "bytes": 0, "raw_bytes": 0, "begun": 0,
-    "finished_from_ms": null, "finished_to_ms": null, "unreadable": 0,
-    "waiting": 0, "waiting_bytes": 0, "waiting_since_ms": null}]}
+   {"class": "audit", "packs": 1, "flows": 1, "begun": 0,
+    "finished_from_ms": 1798149437993, "finished_to_ms": 1798149437993, "unreadable": 0,
+    "waiting": 0, "waiting_bytes": 0, "waiting_since_ms": null, ...}]}
 ```

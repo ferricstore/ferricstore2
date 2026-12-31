@@ -228,8 +228,8 @@ ferricstore2 --data-dir /var/lib/ferricstore2 --host 0.0.0.0 \
 
 Then name a class in a type's [policy](../docs/commands/policies.md#flowpolicyset):
 `FLOW.POLICY.SET invoice ARCHIVE audit`. What happens to the Flows is in
-[Keeping finished Flows](../docs/commands/archive.md). This version writes
-packs and has no command yet that reads a Flow back.
+[Keeping finished Flows](../docs/commands/archive.md), and how they are read
+back.
 
 **The bucket.** Every class is a folder below the prefix, so a rule of the bucket
 can move `production/audit/flows/` to a cheaper storage class after a while and let
