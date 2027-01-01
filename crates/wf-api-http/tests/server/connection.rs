@@ -305,6 +305,8 @@ fn a_listener_tells_its_connections_and_its_answers() -> TestResult {
     eventually(|| gauge.open() == 1)?;
     drop(second);
     assert_eq!(running.drain(Duration::from_secs(30))?, 0);
-    assert_eq!((gauge.open(), gauge.accepted()), (0, 2));
+    // The last connection gives its slot back a moment after it closed.
+    eventually(|| gauge.open() == 0)?;
+    assert_eq!(gauge.accepted(), 2);
     Ok(())
 }
