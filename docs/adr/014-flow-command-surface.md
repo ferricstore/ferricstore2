@@ -228,7 +228,11 @@ Each step is one commit with its tests.
   retention (create options over the state's retention over node defaults)
   and its `max_active_ms` (a create's `infinity` opts out, which also fixes
   a step 1 departure that stored and showed `"infinity"`), and a retry hands
-  the type's retry view to the domain reducer. The typed protocol has no
+  the type's retry view to the domain reducer. Until 0.2.19 two ways to make a
+  Flow left the type's limits out: an independent batch on the queue path
+  (ADR-011), and `FLOW.RUN_STEPS_MANY`. A batch of a type whose policy sets a
+  limit now takes the way of `FLOW.CREATE`, since the compact record has no
+  room for one; any other type's keeps the compact record. The typed protocol has no
   top-level `retention`, `version`, `mode` or `governance` option, so those
   are refused as unknown; state-level governance is refused until the
   governance step. The policy scenario matches Elixir except those refusals

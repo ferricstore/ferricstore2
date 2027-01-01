@@ -3,16 +3,18 @@
 //! round's flat WAL buffer without intermediate `Logged` or per-item
 //! allocations.
 
+use wf_application::commands::flow::create::CreateFlow;
 use wf_application::commands::flow::value_codec;
 use wf_application::commands::queue::{
     CompleteFlow, ItemOutcome, NewFlow, PackedCompleteItem, PackedCreateItem, Partition,
     ServiceError,
 };
+use wf_domain::value::DomainError;
 use wf_domain::workflow::Outcome;
 
 use super::super::command::RoundLog;
-use super::ShardState;
 use super::store::{CompleteArgs, CreateArgs};
+use super::{ShardState, flow_key, valid_id};
 
 impl ShardState {
     fn create_checked(
@@ -26,6 +28,9 @@ impl ShardState {
         let (flow_type, state, run_at, priority) = shape;
         let explicit = matches!(partition, Partition::Named(_));
         self.fifo_guard((flow_type, state), false, priority, Some(explicit))?;
+        if self.limits_new(flow_type, state) {
+            return self.create_limited(now, shape, (id, payload), partition, log);
+        }
         let applied = self.apply_create_direct(
             CreateArgs {
                 now,
@@ -43,6 +48,37 @@ impl ShardState {
             Ok(Outcome::Changed | _) => Ok(()),
             Err(error) => Err(error),
         }
+    }
+
+    /// The same for a type whose policy limits its Flows: they carry their
+    /// limits from the start, which the compact record has no room for.
+    fn create_limited(
+        &mut self,
+        now: u64,
+        (flow_type, state, run_at_ms, priority): (&[u8], &[u8], Option<u64>, u8),
+        (id, payload): (Vec<u8>, Option<Vec<u8>>),
+        partition: Partition,
+        log: &mut RoundLog,
+    ) -> ItemOutcome {
+        valid_id(&id)?;
+        let key = flow_key(partition.clone(), id.clone());
+        self.warm(&key)?;
+        if self.records.contains_key(&key) {
+            return Err(ServiceError::Domain(DomainError::AlreadyExists));
+        }
+        let create = CreateFlow {
+            run_at_ms,
+            priority,
+            payload,
+            partition_key: match &partition {
+                Partition::Named(name) => Some(name.clone()),
+                Partition::Auto(_) => None,
+            },
+            ..CreateFlow::plain(id, flow_type.to_vec(), state.to_vec())
+        };
+        let (outcome, change) = self.create_flow(now, create, partition);
+        log.extend(change);
+        outcome.map(drop)
     }
 
     /// Creates one Flow from an owned [`NewFlow`] and appends its WAL record
@@ -162,3 +198,6 @@ impl ShardState {
         )
     }
 }
+
+#[cfg(test)]
+mod tests;

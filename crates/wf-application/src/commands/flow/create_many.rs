@@ -9,12 +9,11 @@
 //! all fail, other groups are created. An independent batch decides each
 //! item alone. Ids repeat only in independent batches.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 use super::create::{
     self, CreateFlow, MAX_PARTITION_KEY_BYTES, MAX_STATE_BYTES, MAX_TYPE_BYTES, bounded,
 };
-use super::meta::Attributes;
 use super::term::Term;
 use super::{FlowError, MAX_EXACT, MAX_FLOW_ID_BYTES, value_codec};
 use crate::commands::queue::ServiceError;
@@ -288,28 +287,12 @@ fn build_compact_item(shared: &SharedCompact, item: CompactItem) -> Result<Creat
         None => shared.partition_key.clone(),
     };
     Ok(CreateFlow {
-        id: item.id,
-        flow_type: shared.flow_type.clone(),
-        state: shared.state.clone(),
         partition_key: item_pk,
         payload: item.payload.map(value_codec::escape),
-        parent_flow_id: None,
-        root_flow_id: None,
-        correlation_id: None,
-        idempotent: false,
         now_ms: shared.now_ms,
         run_at_ms: shared.run_at_ms,
         priority: shared.priority,
-        retention_ttl_ms: None,
-        max_active_ms: None,
-        history_hot_max_events: None,
-        history_max_events: None,
-        attributes: Attributes::new(),
-        state_meta: BTreeMap::new(),
-        values: BTreeMap::new(),
-        value_refs: BTreeMap::new(),
-        payload_ref: None,
-        reader: None,
+        ..CreateFlow::plain(item.id, shared.flow_type.clone(), shared.state.clone())
     })
 }
 

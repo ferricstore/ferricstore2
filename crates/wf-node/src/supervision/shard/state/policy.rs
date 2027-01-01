@@ -9,7 +9,11 @@
 
 use std::sync::Arc;
 
-use wf_application::commands::flow::policy::{self, Installed, Lifecycle, PolicyGet, PolicySet};
+use wf_application::commands::flow::create::MaxActive;
+use wf_application::commands::flow::policy::{
+    self, Installed, Lifecycle, PolicyGet, PolicySet, lifecycle,
+};
+use wf_application::commands::flow::record::FlowMeta;
 use wf_application::commands::flow::term::Term;
 use wf_application::commands::queue::ServiceError;
 use wf_consensus::group::{ARCHIVE, RELEASES};
@@ -45,6 +49,38 @@ impl ShardState {
             history_hot_max_events: defaults.history_hot_max_events,
             history_max_events: defaults.history_max_events,
         }
+    }
+
+    /// The metadata of a Flow made in `state` by a command that says nothing
+    /// else of it: the limits `given` (retention, hot history, history) over
+    /// its type's policy over the node's own.
+    pub(super) fn limited_meta(
+        &self,
+        flow_type: &[u8],
+        state: &[u8],
+        given: [Option<u64>; 3],
+    ) -> FlowMeta {
+        let policy = self.policy(flow_type).map(|installed| &installed.policy);
+        let limits = lifecycle(policy, Some(state), self.lifecycle_defaults(), given);
+        FlowMeta {
+            retention_ttl_ms: limits.ttl_ms,
+            max_active_ms: policy
+                .and_then(|policy| policy.max_active_ms)
+                .map(MaxActive::Ms),
+            history_hot_max_events: limits.history_hot_max_events,
+            history_max_events: limits.history_max_events,
+            ..self.defaults()
+        }
+    }
+
+    /// Whether a policy gives a Flow made in `state` other limits than the
+    /// node's own, which a Flow without metadata has.
+    pub(super) fn limits_new(&self, flow_type: &[u8], state: &[u8]) -> bool {
+        self.policy(flow_type).is_some_and(|installed| {
+            let own = self.lifecycle_defaults();
+            installed.policy.max_active_ms.is_some()
+                || lifecycle(Some(&installed.policy), Some(state), own, [None; 3]) != own
+        })
     }
 
     /// Holds `installed` unless this shard has a newer generation of its

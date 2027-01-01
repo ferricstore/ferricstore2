@@ -86,10 +86,8 @@ impl ShardState {
             return Err(ServiceError::rejected("ERR flow already exists".to_owned()));
         }
         let first = spec.states.first().ok_or(ServiceError::Unavailable)?;
-        let mut meta = FlowMeta {
-            retention_ttl_ms: spec.retention_ttl_ms.unwrap_or(self.retention_ms),
-            ..self.defaults()
-        };
+        let given = [spec.retention_ttl_ms, None, None];
+        let mut meta = self.limited_meta(&spec.flow_type, first, given);
         let record_id = RecordId::new(key.1.to_vec()).map_err(|_| ServiceError::InvalidId)?;
         let mut record = workflow::start_and_claim_direct(DirectStartAndClaim {
             id: record_id,

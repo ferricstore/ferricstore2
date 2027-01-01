@@ -7,7 +7,6 @@ use wf_application::commands::flow::Term;
 use wf_application::commands::flow::create::{CreateFlow, MaxActive};
 use wf_application::commands::flow::meta::{self, StateMeta};
 use wf_application::commands::flow::pages::Pages;
-use wf_application::commands::flow::policy;
 use wf_application::commands::flow::record::{FlowMeta, NamedValue};
 use wf_application::commands::queue::{Partition, ServiceError};
 use wf_domain::workflow::{self, CommittedCommand, Create, FlowValue, Operation};
@@ -159,16 +158,11 @@ impl ShardState {
             .iter()
             .map(|(name, bytes)| (name.clone(), NamedValue::new(1, bytes.clone())))
             .collect();
-        let defaults = self.defaults();
         // Elixir's `flow_lifecycle_for_create/2`: the type's policy for the
         // create state, under the create's own options.
-        let policy = self
-            .policy(&create.flow_type)
-            .map(|installed| &installed.policy);
-        let limits = policy::lifecycle(
-            policy,
-            Some(&create.state),
-            self.lifecycle_defaults(),
+        let limits = self.limited_meta(
+            &create.flow_type,
+            &create.state,
             [
                 create.retention_ttl_ms,
                 create.history_hot_max_events,
@@ -179,9 +173,7 @@ impl ShardState {
         let max_active_ms = match create.max_active_ms {
             Some(MaxActive::Infinity) => None,
             Some(limit) => Some(limit),
-            None => policy
-                .and_then(|policy| policy.max_active_ms)
-                .map(MaxActive::Ms),
+            None => limits.max_active_ms,
         };
         Ok(FlowMeta {
             parent_flow_id: create.parent_flow_id.clone(),
@@ -190,14 +182,11 @@ impl ShardState {
                 .clone()
                 .filter(|root| *root != create.id),
             correlation_id: create.correlation_id.clone(),
-            retention_ttl_ms: limits.ttl_ms,
             max_active_ms,
-            history_hot_max_events: limits.history_hot_max_events,
-            history_max_events: limits.history_max_events,
             attributes: create.attributes.clone(),
             state_meta,
             values,
-            ..defaults
+            ..limits
         })
         .and_then(|mut meta| {
             let partition = Partition::for_new_flow(&create.id, create.partition_key.as_deref());

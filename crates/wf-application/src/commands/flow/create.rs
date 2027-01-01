@@ -109,6 +109,37 @@ pub struct CreateFlow {
     pub reader: Option<Reader>,
 }
 
+impl CreateFlow {
+    /// A Flow of which nothing else is said.
+    #[must_use]
+    pub const fn plain(id: Vec<u8>, flow_type: Vec<u8>, state: Vec<u8>) -> Self {
+        Self {
+            id,
+            flow_type,
+            state,
+            partition_key: None,
+            payload: None,
+            parent_flow_id: None,
+            root_flow_id: None,
+            correlation_id: None,
+            idempotent: false,
+            now_ms: None,
+            run_at_ms: None,
+            priority: 0,
+            retention_ttl_ms: None,
+            max_active_ms: None,
+            history_hot_max_events: None,
+            history_max_events: None,
+            attributes: Attributes::new(),
+            state_meta: BTreeMap::new(),
+            values: BTreeMap::new(),
+            value_refs: BTreeMap::new(),
+            payload_ref: None,
+            reader: None,
+        }
+    }
+}
+
 pub(super) fn bounded(key: &str, value: Option<&[u8]>, max: usize) -> Result<(), FlowError> {
     match value {
         Some(value) if value.len() > max => {
