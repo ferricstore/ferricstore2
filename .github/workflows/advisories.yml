@@ -36,6 +36,6 @@ jobs:
       - name: Install pinned Rust
         run: rustup toolchain install 1.99.0 --profile minimal
       - name: Install repository-local audit tool
-        run: cargo +1.99.0 install cargo-deny --version 0.20.2 --locked --root .tools
+        run: bash scripts/install-cargo-deny.sh
       - name: Audit against today's advisory database
         run: .tools/bin/cargo-deny --locked --workspace check advisories

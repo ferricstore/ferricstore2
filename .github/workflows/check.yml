@@ -1,7 +1,12 @@
 name: Infrastructure checks
 
+# ADR-070: the parts of scripts/check.sh run side by side, each on a runner
+# of its own, on both hosts. tests/lint/test_check_parts.py holds that none
+# is left out. A tag starts nothing here: release.yml builds only a commit
+# these checks passed.
 on:
   push:
+    branches: ['**']
   pull_request:
   workflow_dispatch:
 
@@ -12,21 +17,25 @@ concurrency:
   group: infrastructure-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: 1.99.0
+  # A runner builds once: what incremental builds keep is never read.
+  CARGO_INCREMENTAL: 0
+
 jobs:
   check:
-    name: Rust 1.99.0 / ${{ matrix.os }} / default features
+    name: Rust 1.99.0 / ${{ matrix.os }} / ${{ matrix.parts }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15]
+        parts: [lint simulation, node, crates, release]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
-    env:
-      CARGO_TERM_COLOR: always
-      RUSTUP_TOOLCHAIN: 1.99.0
     steps:
       - name: Checkout
         # actions/checkout v7.0.1; verified against upstream refs/tags/v7.0.1.
@@ -36,8 +45,17 @@ jobs:
       - name: Install pinned Rust components
         run: rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy
       - name: Install repository-local audit tool
-        run: cargo +1.99.0 install cargo-deny --version 0.20.2 --locked --root .tools
+        if: contains(matrix.parts, 'lint')
+        run: bash scripts/install-cargo-deny.sh
+      - name: Install pinned Verus and its Rust toolchain
+        # ADR-040: the verifier for crates/wf-proofs, a crate for tests
+        # only; the script refuses an archive whose SHA-256 is not pinned.
+        if: contains(matrix.parts, 'lint')
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          bash scripts/install-verus.sh
       - name: Install pinned compiler-control tooling
+        if: contains(matrix.parts, 'crates')
         # erlef/setup-beam v1.24.0; verified against the upstream release commit.
         uses: erlef/setup-beam@fc68ffb90438ef2936bbb3251622353b3dcb2f93
         with:
@@ -46,17 +64,26 @@ jobs:
           version-type: strict
           install-hex: 'false'
           install-rebar: 'false'
-      - name: Install pinned Verus and its Rust toolchain
-        # ADR-040: the verifier for crates/wf-proofs, a crate for tests
-        # only; the script refuses an archive whose SHA-256 is not pinned.
-        run: |
-          rustup toolchain install 1.100.1 --profile minimal
-          bash scripts/install-verus.sh
       - name: Run local and CI checks
-        run: bash scripts/check.sh
-      - name: Histories in containers, with members cut off (Linux)
-        # ADR-045, step 2: the members run in Docker containers, so a fault
-        # can cut one off from its peers. GitHub's macOS runners have no
-        # Docker; the macOS host runs these by hand.
-        if: runner.os == 'Linux'
+        run: bash scripts/check.sh ${{ matrix.parts }}
+
+  containers:
+    # ADR-045, step 2: the members run in Docker containers, so a fault can
+    # cut one off from its peers. GitHub's macOS runners have no Docker; the
+    # macOS host runs these by hand.
+    name: Rust 1.99.0 / ubuntu-24.04 / histories in containers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        # actions/checkout v7.0.1; verified against upstream refs/tags/v7.0.1.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.99.0 --profile minimal
+      - name: Histories in containers, with members cut off
         run: bash scripts/histories-containers.sh

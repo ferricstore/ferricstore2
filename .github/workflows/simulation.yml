@@ -6,7 +6,8 @@ name: Daily simulation
 # more, a new block each day (the day's number since 1970 times
 # SEEDS_A_DAY, onward), so a rare failure shows up with its seed: the log
 # names it and the command that runs it alone
-# (`bash scripts/simulate-seeds.sh SEED`).
+# (`bash scripts/simulate-seeds.sh SEED`). Four runners take a quarter of
+# the seeds each (ADR-070).
 on:
   schedule:
     - cron: '47 4 * * *'
@@ -27,9 +28,13 @@ concurrency:
 
 jobs:
   simulation:
-    name: simulation long run / ubuntu-24.04
+    name: simulation long run / ubuntu-24.04 / ${{ matrix.share }}
+    strategy:
+      fail-fast: false
+      matrix:
+        share: ['1/4', '2/4', '3/4', '4/4']
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -48,6 +53,7 @@ jobs:
       - name: Run the seeds
         env:
           ASKED: ${{ inputs.seeds }}
+          SHARE: ${{ matrix.share }}
         run: |
           seeds="$ASKED"
           if [[ -z "$seeds" ]]; then
@@ -55,5 +61,5 @@ jobs:
             first=$(( day * SEEDS_A_DAY ))
             seeds="$first..$(( first + SEEDS_A_DAY ))"
           fi
-          echo "seeds $seeds"
-          bash scripts/simulate-seeds.sh "$seeds"
+          echo "seeds $seeds, share $SHARE"
+          bash scripts/simulate-seeds.sh "$seeds" "$SHARE"
