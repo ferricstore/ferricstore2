@@ -70,7 +70,8 @@ What to do with that:
 
 - **A Flow that runs for months and replaces its values** should keep fewer events. By
   default it keeps 100,000, and every value they name. Set `HISTORY_MAX_EVENTS` when you
-  [make it](lifecycle.md#flowcreate) or in its type's [policy](policies.md#flowpolicyset).
+  [make it](lifecycle.md#flowcreate) or in its type's [policy](policies.md#flowpolicyset)
+  before you do: a Flow that is there already keeps the number it was made with.
 - **To keep one old value**, attach its reference under another name with `value_refs`
   while it still reads, or put what many Flows need as a
   [shared value](#flowvalueput). A reference in a file or a table of your own does
