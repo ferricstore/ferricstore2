@@ -97,13 +97,14 @@ impl Running {
     }
 }
 
-/// Waits until `met` holds, at most two seconds.
+/// Waits until `met` holds, at most ten seconds: a busy machine took more
+/// than two for the 400 answers one test asks for.
 fn eventually(mut met: impl FnMut() -> bool) -> TestResult {
-    for _ in 0..400 {
+    for _ in 0..2_000 {
         if met() {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    Err("it did not happen within two seconds".into())
+    Err("it did not happen within ten seconds".into())
 }

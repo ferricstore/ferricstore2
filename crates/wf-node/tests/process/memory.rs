@@ -42,7 +42,8 @@ fn an_idle_node_gives_back_what_a_burst_freed() -> TestResult {
     let most = held(node.id())?;
     // Threads keep some for their next requests.
     let settled = before + 64 * 1024 * 1024;
-    let until = Instant::now() + Duration::from_secs(10);
+    // The payloads go to disk first, which took a busy runner over ten.
+    let until = Instant::now() + Duration::from_secs(30);
     let mut least = most;
     while Instant::now() < until && least > settled {
         std::thread::sleep(Duration::from_millis(200));

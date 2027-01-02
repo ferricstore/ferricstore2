@@ -105,6 +105,10 @@ fn a_client_that_stops_reading_is_closed_after_the_send_timeout() -> TestResult 
         limits.send_timeout = Duration::from_millis(200);
     }))?;
     let mut client = Client::connect(&running)?;
+    // Before the server closes: macOS refuses the option (EINVAL) after.
+    client
+        .stream
+        .set_read_timeout(Some(Duration::from_secs(5)))?;
     let body = echo(&"m".repeat(1024 * 1024))?;
     for request in 0..32 {
         // A slow machine may still send when the time is up.
@@ -113,9 +117,6 @@ fn a_client_that_stops_reading_is_closed_after_the_send_timeout() -> TestResult 
         }
     }
     std::thread::sleep(Duration::from_secs(1));
-    client
-        .stream
-        .set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut buffer = vec![0; 1 << 20];
     let mut read = 0_usize;
     loop {
