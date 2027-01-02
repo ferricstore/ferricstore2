@@ -275,7 +275,9 @@ forever on that.
     claim 2, and claim 2 takes A. Claim 1 finds A gone. It would see B if it
     looked again, as more came since it looked. But its client is gone, so it
     ended there, and nobody knew of B. Now it wakes the next claim if more came
-    since it looked (`Board::end_unseen`).
+    since it looked (`Board::end_unseen`). It also hands on when the next
+    scheduled Flow it knows of falls due, which is another Flow; at first it did
+    only the one or the other (found by review).
   - *It looked again, and took over a Flow whose lease had just ended.* That one
     had woken nobody yet, so the next claim has to look (`Woken::left_by`). But
     the claim had forgotten that it was woken for anything.

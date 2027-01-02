@@ -165,7 +165,8 @@ impl Board {
 
     /// Ends a claim that parks when its client is gone. Flows that came since it
     /// looked are seen by nobody then, if those woken for them took what this one
-    /// was woken for: the next waiter looks in its place.
+    /// was woken for: the next waiter looks in its place. And one learns when the
+    /// Flow falls due that this one waited for.
     pub(super) fn end_unseen(
         &mut self,
         leaving: &mut Parked,
@@ -175,9 +176,8 @@ impl Board {
         let missed = self.epochs.epoch_for(&leaving.flow_type) != leaving.epoch;
         if let Some(woken) = leaving.woken.take_if(|_| missed) {
             self.arrived_one(&Arc::new(woken.arrival.one()), now, wakes);
-        } else {
-            self.hand_on(leaving);
         }
+        self.hand_on(leaving);
     }
 
     #[cfg(test)]
