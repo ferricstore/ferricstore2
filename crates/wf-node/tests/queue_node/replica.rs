@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use wf_application::commands::flow::{self, FlowService, Term};
-use wf_application::commands::queue::{CreateFlows, QueueService, ServiceError};
+use wf_application::commands::queue::{CreateFlows, MemberRole, QueueService, ServiceError};
 use wf_node::composition::{QueueNode, QueueNodeConfig, Replica};
 use wf_test_support::ports::loopback;
 
@@ -110,16 +110,16 @@ fn create(node: &QueueNode, ids: &[String]) -> TestResult<Result<(), ServiceErro
 }
 
 /// The member whose shards serve, once one does and, of a group whose members
-/// are all open, once each of them has what it served. One stopped with nothing
-/// of its group yet may not vote until all the others answer (ADR-042), so two
-/// of three would not be enough then.
+/// are all open, once each of them has what it served and its voters vote. One
+/// stopped before its log says that it votes may not until all the others
+/// answer (ADR-042), so two of three would not be enough then.
 pub(super) fn serving(nodes: &BTreeMap<u64, QueueNode>, probe: &str) -> TestResult<u64> {
     let until = Instant::now() + Duration::from_secs(20);
     let led = served(nodes, probe, until)?;
     for (id, node) in nodes.iter().filter(|_| nodes.len() == MEMBERS.len()) {
         loop {
             let seen = state_of(node, probe);
-            if matches!(seen, Ok(Term::Bin(_))) {
+            if matches!(seen, Ok(Term::Bin(_))) && may_stop(node) {
                 break;
             }
             if Instant::now() > until {
@@ -130,6 +130,13 @@ pub(super) fn serving(nodes: &BTreeMap<u64, QueueNode>, probe: &str) -> TestResu
         }
     }
     Ok(led)
+}
+
+/// Whether `node` votes, if it ever will: its log says so from then on, and it
+/// votes when it starts again.
+fn may_stop(node: &QueueNode) -> bool {
+    let votes = node.measure().group.is_some_and(|group| group.votes);
+    votes || node.role() == MemberRole::Replica
 }
 
 /// [`serving`], and no read of the other members: what the test asks of them

@@ -79,6 +79,12 @@ and answers `GET /health/live` and `GET /health/ready` on
   data, then stopped while catching up, vote with part of the log. A lost
   storage loses the mark with it, and the mark outlives purges as the vote
   does.
+  The mark is written right after the member may vote, not before, so one
+  stopped between the two, within a write of its very first start or of its
+  catching up, asks again, and needs every other member for it. Its status and
+  `ferricstore_group_votes` say that it does not vote then (2 Jan 2027; they
+  said it did). Found as a test that stopped a member that soon: with another
+  one down, the group had no leader, and nothing told why.
 - **A leader takes back a follower that lost its data:** the leader had
   recorded how far that follower's log matched, and OpenRaft stops it when
   the follower's log goes back (a panic in debug builds; in release builds

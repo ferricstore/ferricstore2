@@ -18,7 +18,9 @@ pub struct Status {
     pub leads: bool,
     /// The member that leads, as it knows it.
     pub leader: Option<u64>,
-    /// Whether it votes, as its group's last membership says.
+    /// Whether it votes, as its group's last membership and the mark in its
+    /// own log say: one that lost its data does not before it caught up
+    /// (ADR-019), so the group has one vote less until then.
     pub votes: bool,
     /// The term it knows.
     pub term: u64,
@@ -56,7 +58,7 @@ impl<T: Transport> Member<T> {
     /// How this member stands in its group.
     #[must_use]
     pub fn status(&self) -> Status {
-        let votes = self.role() == Role::Voter;
+        let votes = self.role() == Role::Voter && self.stores.0.voter();
         let metrics = self.raft.metrics();
         let seen = metrics.borrow_watched();
         let leads = seen.running_state.is_ok() && seen.current_leader == Some(self.id);

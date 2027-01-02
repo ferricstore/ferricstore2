@@ -81,7 +81,7 @@ observations, at `b3a51c7d`:
 | `ferricstore_log_failed` | gauge | 1 once the log refuses writes |
 | `ferricstore_disk_bytes{store}` | gauge | file sizes by what they hold |
 | `ferricstore_snapshot_timestamp_seconds` | gauge | when the newest snapshot was written |
-| `ferricstore_group_*` | gauge | in a group: `leads`, `has_leader`, `votes`, `term`, `last_log_index`, `applied_index`, `snapshot_index` |
+| `ferricstore_group_*` | gauge | in a group: `leads`, `has_leader`, `votes`, `term`, `last_log_index`, `applied_index`, `snapshot_index`. `votes` is 0 on a voter that lost its data until it caught up ([ADR-019](019-cluster-setup.md)), since 2 Jan 2027; before, it was 1 and a group that lacked its vote counted three voters |
 | `ferricstore_group_member_lag_entries{member}` | gauge | on the leader: entries the member does not hold yet |
 | `ferricstore_group_member_silence_seconds{member}` | gauge | on the leader: since the member last answered; `+Inf` until it first did |
 | `ferricstore_group_member_memory_level{member}` | gauge | on the leader: how far the member's memory has run down as it last said, 0 with room for new Flows to 5 ([ADR-060](060-every-member-of-a-group-counts.md), as the next) |

@@ -107,3 +107,34 @@ fn a_leader_tells_who_lags_and_only_it_counts_what_it_decided() -> TestResult {
     assert!(behind > 3 && silent.is_none(), "{told:#?}");
     Ok(())
 }
+
+/// A member that lost its data gives no vote until it has caught up
+/// (ADR-019), and says so: a group that cannot elect a leader for want of its
+/// vote would count three voters otherwise.
+#[test]
+fn a_member_that_lost_its_data_says_that_it_does_not_vote_yet() -> TestResult {
+    let path = directory("replica-measures-lost")?;
+    let peers = peers()?;
+    let mut nodes = BTreeMap::new();
+    for id in MEMBERS {
+        nodes.insert(id, open(&path, id, &peers)?);
+    }
+    let leader = serving(&nodes, "probe")?;
+    let others: Vec<u64> = MEMBERS.into_iter().filter(|id| *id != leader).collect();
+    let (gone, lost) = (others[0], others[1]);
+    let votes = |measures: &Measures| measures.group.as_ref().is_some_and(|group| group.votes);
+
+    // It asks every other member what it lost, and one of them is down.
+    drop(nodes.remove(&gone));
+    drop(nodes.remove(&lost));
+    std::fs::remove_dir_all(path.join(format!("n{lost}")))?;
+    nodes.insert(lost, open(&path, lost, &peers)?);
+    let asking = nodes.get(&lost).ok_or("it did not start")?;
+    assert!(!votes(&asking.measure()), "{:#?}", asking.measure());
+
+    nodes.insert(gone, open(&path, gone, &peers)?);
+    let back = nodes.get(&lost).ok_or("it is gone")?;
+    let told = until(back, "voting", votes)?;
+    assert!(told.group.is_some_and(|group| group.applied.is_some()));
+    Ok(())
+}
