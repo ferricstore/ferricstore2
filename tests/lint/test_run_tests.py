@@ -12,6 +12,7 @@ import unittest
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "run-tests.sh"
 
 TEST = "#[test]\nfn holds() {}\n"
+ODD = "a 'b' \"c\" $HOME `d` \\ e\n f"
 PACKAGE = {
     "Cargo.toml": """[package]
 name = "two-words"
@@ -29,7 +30,32 @@ harness = false
     "src/main.rs": f"fn main() {{}}\n\n{TEST}",
     "examples/shown.rs": f"fn main() {{}}\n\n{TEST}",
     "benches/slow-one.rs": "fn main() {}\n",
-    "tests/my-test.rs": TEST,
+    "tests/my-test.rs": '''#[test]
+fn it_gets_what_cargo_gives() {
+    let here = env!("CARGO_MANIFEST_DIR");
+    assert_eq!(std::env::var("CARGO_MANIFEST_DIR").as_deref(), Ok(here));
+    assert_eq!(std::env::var("CARGO_PKG_NAME").as_deref(), Ok("two-words"));
+    let here = std::fs::canonicalize(here);
+    assert_eq!(here.ok(), std::env::current_dir().and_then(std::fs::canonicalize).ok());
+    assert_eq!(std::env::var("ODD").ok().as_deref(), option_env!("SAME_ODD"));
+    let threads = std::env::var("THREADS").unwrap_or("8".to_owned());
+    let given: Vec<_> = std::env::args().skip(1).collect();
+    assert_eq!(given, ["--test-threads", &threads]);
+}
+''',
+    # On a Mac cargo takes the program away and puts it back, each time it runs.
+    "tests/starts-it.rs": '''use std::os::unix::fs::MetadataExt;
+
+#[test]
+fn the_packages_own_program_stays_where_it_is() {
+    let program = env!("CARGO_BIN_EXE_two-words");
+    let is = || std::fs::metadata(program).map(|is| (is.ino(), is.ctime_nsec())).ok();
+    let was = is();
+    assert!(was.is_some());
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert_eq!(is(), was);
+}
+''',
     "tests/queue/main.rs": f"""{TEST}
 #[test]
 fn asked() {{
@@ -41,14 +67,16 @@ fn asked() {{
 # The real cargo, which for some of the tests leaves out a part of its work.
 CARGO = """#!/usr/bin/env bash
 printf '%s\\n' "$*" >>"$ASKED"
-if [[ -n "${SILENT:-}" && "$*" == *--no-run* ]]; then
-    "$REAL_CARGO" "$@" >/dev/null
-elif [[ -n "${SKIPPED:-}" && "$*" == *"--test queue"* ]]; then
-    printf 'test result: ok. 2 passed; 0 failed\\n'
-else
-    exec "$REAL_CARGO" "$@"
+if [[ -n "${SILENT:-}" && "$*" == *--all-targets* ]]; then
+    exec "$REAL_CARGO" "$@" >/dev/null
+fi
+"$REAL_CARGO" "$@" || exit
+if [[ -n "${SKIPPED:-}" && "$*" == *--all-targets* ]]; then
+    rm "$WF_RUN_LOGS"/starts/queue-*
 fi
 """
+
+PASSED = "Passed: 8 tests in 7 programs and the doctests\n"
 
 
 class RunTests(unittest.TestCase):
@@ -91,46 +119,44 @@ class RunTests(unittest.TestCase):
         self.assertEqual(list((self.root / "tmp").iterdir()), [])
         return answer, asked.read_text().splitlines() if asked.exists() else []
 
-    def test_every_program_runs_once_with_the_packages_named(self):
-        answer, asked = self.run_script("-p", "two-words", WF_TEST_THREADS="5")
+    def test_cargo_builds_them_and_each_runs_once_with_no_cargo_beside_it(self):
+        answer, asked = self.run_script("-p", "two-words")
         self.assertEqual(answer.returncode, 0, answer.stdout + answer.stderr)
-        packages = "test -p two-words"
-        self.assertTrue(asked[0].startswith(f"{packages} --all-targets --locked --no-run "), asked[0])
-        self.assertEqual(
-            sorted(asked[1:]),
-            [
-                f"{packages} --locked --no-fail-fast --bench slow-one",
-                f"{packages} --locked --no-fail-fast --doc",
-                f"{packages} --locked --no-fail-fast --example shown -- --test-threads 5",
-                f"{packages} --locked --no-fail-fast --lib --bins -- --test-threads 5",
-                f"{packages} --locked --no-fail-fast --test my-test -- --test-threads 5",
-                f"{packages} --locked --no-fail-fast --test queue -- --test-threads 5",
-            ],
-        )
-        self.assertIn("Passed: 7 tests in 6 programs and the doctests\n", answer.stdout)
+        self.assertEqual(len(asked), 2, asked)
+        self.assertTrue(asked[0].startswith("test -p two-words --all-targets --locked "), asked[0])
+        self.assertEqual(asked[1], "test -p two-words --locked --doc")
+        ran = sorted(line.split(",")[0] for line in answer.stdout.splitlines() if line.startswith("ok: "))
+        programs = ["bench:slow-one", "doctests", "example:shown", "test:my-test", "test:queue", "test:starts-it"]
+        self.assertEqual(ran, [f"ok: {name}" for name in [*programs, "unit:two-words", "unit:two_words"]])
+        self.assertIn(PASSED, answer.stdout)
+
+    def test_a_program_gets_what_it_gets_from_cargo(self):
+        answer, _ = self.run_script("-p", "two-words", WF_TEST_THREADS="5", THREADS="5", ODD=ODD, SAME_ODD=ODD)
+        self.assertEqual(answer.returncode, 0, answer.stdout + answer.stderr)
+        self.assertIn(PASSED, answer.stdout)
 
     def test_how_the_caller_has_cargo_speak_changes_nothing(self):
         # GitHub's jobs ask for colours, and the names of the programs came
         # between escapes that the script did not know: it ran none and passed.
-        for setting in ({"CARGO_TERM_COLOR": "always"}, {"CARGO_TERM_QUIET": "true"}, {"CARGO_TERM_VERBOSE": "true"}):
+        for setting in ({"CARGO_TERM_COLOR": "always", "CARGO_TERM_VERBOSE": "true"}, {"CARGO_TERM_QUIET": "true"}):
             with self.subTest(setting):
                 answer, asked = self.run_script("--workspace", **setting)
                 self.assertEqual(answer.returncode, 0, answer.stdout + answer.stderr)
-                self.assertEqual(len(asked), 7)
-                self.assertIn("Passed: 7 tests in 6 programs and the doctests\n", answer.stdout)
+                self.assertEqual(len(asked), 2)
+                self.assertIn(PASSED, answer.stdout)
 
     def test_a_program_that_fails_fails_the_run_and_says_why(self):
-        answer, asked = self.run_script("-p", "two-words", FAILING="1")
+        answer, _ = self.run_script("-p", "two-words", FAILING="1")
         self.assertNotEqual(answer.returncode, 0)
         self.assertIn("FAILED: test:queue\nfailures:", answer.stdout)
         self.assertIn("why it failed", answer.stdout)
         # The others run all the same.
-        self.assertEqual(len(asked), 7)
+        self.assertEqual(answer.stdout.count("\nok: "), 7, answer.stdout)
 
     def test_a_program_that_did_not_run_fails_the_run(self):
         answer, _ = self.run_script("-p", "two-words", SKIPPED="1")
         self.assertNotEqual(answer.returncode, 0)
-        self.assertRegex(answer.stderr, r"\ABuilt and not run:\nqueue-[0-9a-f]+\n\Z")
+        self.assertRegex(answer.stderr, r"\ABuilt and not started:\nqueue-[0-9a-f]+\n\Z")
 
     def test_a_cargo_that_names_no_program_fails_the_run(self):
         answer, asked = self.run_script("-p", "two-words", SILENT="1")
