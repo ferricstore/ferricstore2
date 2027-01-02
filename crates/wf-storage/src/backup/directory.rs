@@ -15,6 +15,9 @@ use super::{
     sync_directory,
 };
 
+#[cfg(test)]
+mod tests;
+
 pub(super) const BASE: &str = ".base";
 const BASE_TEMP: &str = ".base.tmp";
 pub(super) const SEGMENT: &str = ".wfgl";
@@ -89,7 +92,7 @@ pub(super) fn lines(
 
 /// Every segment's lines in `directory/log`, allowing a torn tail only on the
 /// highest segment.
-pub(super) fn read_log(directory: &Path) -> Result<BTreeMap<u64, Vec<Synced>>, BackupError> {
+pub(super) fn read_log(directory: &Path) -> Result<Log, BackupError> {
     let mut log = BTreeMap::new();
     let segments = numbers(&directory.join("log"), LINES)?;
     let highest = segments.last().copied();
@@ -100,9 +103,32 @@ pub(super) fn read_log(directory: &Path) -> Result<BTreeMap<u64, Vec<Synced>>, B
     Ok(log)
 }
 
+/// Every segment's lines, by segment.
+type Log = BTreeMap<u64, Vec<Synced>>;
+
+/// The bases in `directory`, oldest first, and the log that `read` finds there
+/// after them. Its node may go on meanwhile, and deletes a base before it deletes
+/// the log it starts from: one that is gone by the end is left out, as its log
+/// may be. When all are, there are newer ones to read.
+pub(super) fn held(
+    directory: &Path,
+    read: impl Fn(&Path) -> Result<Log, BackupError>,
+) -> Result<(Vec<Base>, Log), BackupError> {
+    let listed = directory.join("bases");
+    loop {
+        let mut found = bases(directory)?;
+        let none = found.is_empty();
+        let log = read(directory)?;
+        found.retain(|base| numbered(&listed, base.snapshot, BASE).exists());
+        if none || !found.is_empty() {
+            return Ok((found, log));
+        }
+    }
+}
+
 /// Whether any restorable open moment starting from `base` is at or before
 /// `from`.
-fn has_open_moment_at_or_before(log: &BTreeMap<u64, Vec<Synced>>, base: &Base, from: u64) -> bool {
+fn has_open_moment_at_or_before(log: &Log, base: &Base, from: u64) -> bool {
     let mut next = Some(base.segment);
     while let Some(segment) = next {
         let Some(written) = log.get(&segment) else {

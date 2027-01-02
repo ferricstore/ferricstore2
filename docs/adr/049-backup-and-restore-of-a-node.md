@@ -229,6 +229,11 @@ On 22 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0. Linux is the gate's.
   when the node deleted the oldest base or log between their listing and their
   reading; a test did it three times in three. A file gone since it was listed
   is now skipped, as the backup needs it no more.
+  A reader lists the bases, then the log. When a slow one found the log of every
+  base it had listed gone, it said that the backup held no whole base yet, though
+  there were newer ones. Now a base that is gone by the time the log was read is
+  left out, and when all are, it starts again (`directory.rs`, `held`; 2 Jan 2027,
+  seen once on a disk in memory).
 - **Killed at any point.** `backup::killed` kills a node five times while it
   copies its log every 2 ms and takes one base after another. Each time the
   backup restores to a node with every Flow acknowledged by the moment it names,

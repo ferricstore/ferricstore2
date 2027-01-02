@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::log::GroupLogLimits;
 
-use super::directory::{bases, read_log};
+use super::directory::{held, read_log};
 use super::synced::Synced;
 use super::{BackupError, Base, at, damaged};
 
@@ -155,8 +155,7 @@ impl Backups {
 
 impl Backup {
     fn open(directory: PathBuf) -> Result<Self, BackupError> {
-        let bases = bases(&directory)?;
-        let log = read_log(&directory)?;
+        let (bases, log) = held(&directory, read_log)?;
         let summaries = summarize_log(&log);
         Ok(Self {
             directory,
