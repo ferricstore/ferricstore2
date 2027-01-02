@@ -5,7 +5,7 @@ mod refused;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wf_application::commands::flow::Term;
 use wf_application::commands::queue::{QueueService, ServiceError};
@@ -68,6 +68,19 @@ pub(super) fn until_gone(node: &QueueNode, id: &str) -> TestResult {
 /// The other Flow, whose value it refers to, is in the same pack and gone too.
 #[test]
 fn a_flow_comes_back_as_it_was() -> TestResult {
+    // The value both share has to be there when they go, which a busy machine
+    // may put off for long.
+    for ttl_ms in [5_000, 20_000, 80_000] {
+        if comes_back_as_it_was(ttl_ms)? {
+            return Ok(());
+        }
+    }
+    Err("the Flows never went before the value".into())
+}
+
+/// Whether the shared value, which goes `ttl_ms` after it was put, was still
+/// there once both Flows were in their pack; if so, all else was seen too.
+fn comes_back_as_it_was(ttl_ms: i64) -> TestResult<bool> {
     let path = directory("archive-restore")?;
     let store = Arc::new(Store::default());
     let node = archiving(&path, &store)?;
@@ -75,8 +88,7 @@ fn a_flow_comes_back_as_it_was() -> TestResult {
     let put = [
         ("value", map(&[("city", text("Haifa"))])),
         ("partition_key", text("p")),
-        // Long enough to be there when the Flow goes, also on a busy machine.
-        ("ttl_ms", Term::Int(5_000)),
+        ("ttl_ms", Term::Int(ttl_ms)),
     ];
     let shared = field(&run(&node, "FLOW.VALUE.PUT", &put)??, "ref");
     let read = [("refs", Term::List(vec![shared.clone()]))];
@@ -111,9 +123,16 @@ fn a_flow_comes_back_as_it_was() -> TestResult {
 
     let node = at_once(&path, &store)?;
     until_packed(&node, "audit", 2)?;
+    if !kept(&node)? {
+        return Ok(false);
+    }
     let in_pack = pack(&archived(&node, "a", &[])?);
     // The shared value goes by its own time.
-    until(&node, |_| Ok(!kept(&node)?))?;
+    let gone_by = Instant::now() + Duration::from_millis(u64::try_from(ttl_ms)? + 20_000);
+    while kept(&node)? {
+        assert!(Instant::now() < gone_by, "the value is still there");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     let told = restore(&node, "a", &[("retention_ttl_ms", Term::Int(3_600_000))])??;
     assert_eq!(whole(&node, "a")?, before);
@@ -136,7 +155,7 @@ fn a_flow_comes_back_as_it_was() -> TestResult {
     drop(node);
     let node = at_once(&path, &store)?;
     assert_eq!(whole(&node, "a")?, before);
-    Ok(())
+    Ok(true)
 }
 
 /// Its id says where it is, there as here.

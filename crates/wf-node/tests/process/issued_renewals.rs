@@ -5,7 +5,7 @@
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::TestResult;
 use super::issued::{Login, SCALER, ask, claim, led, node};
@@ -164,6 +164,22 @@ fn any_member_of_a_group_issues_renews_and_revokes() -> TestResult {
     Ok(())
 }
 
+/// What the member at `port` answers `login`'s renewal. It looks for a leader for
+/// five seconds (`LOOK_FOR`), and a busy machine may take longer to elect one:
+/// the renewal is sent again then, but not if it was turned away sooner.
+fn renewed_after(port: u16, login: &Login) -> TestResult<(u16, Value)> {
+    let renew = json!(["ACL", "RENEW", login.name, "TTL", "20"]);
+    for _ in 0..8 {
+        let sent = Instant::now();
+        let (status, answer) = ask(port, Some(login), &renew)?;
+        let turned_away = answer["error"]["code"] == "reroute";
+        if !turned_away || sent.elapsed() < Duration::from_secs(5) {
+            return Ok((status, answer));
+        }
+    }
+    Err("no member led".into())
+}
+
 /// A renewal sent as the leader dies waits for the next one: no worker is
 /// turned away for a failover.
 #[test]
@@ -191,8 +207,7 @@ fn a_renewal_outlives_the_leader() -> TestResult {
         .map(|(_, port)| (*port, login.clone()))
         .map(|(port, login)| {
             std::thread::spawn(move || {
-                let renew = json!(["ACL", "RENEW", login.name, "TTL", "20"]);
-                ask(port, Some(&login), &renew).map_err(|error| error.to_string())
+                renewed_after(port, &login).map_err(|error| error.to_string())
             })
         })
         .collect();

@@ -58,6 +58,10 @@ fn while_the_store_is_down_flows_wait() -> TestResult {
         bytes: u64::try_from(sizes.sum::<usize>())?,
         ..ArchiveStanding::default()
     };
+    // What the archiver counted when it looked last: it looks again soon.
+    until(&node, |_| {
+        Ok(node.measure().archive.is_some_and(|told| told.waiting == 0))
+    })?;
     assert_eq!(node.measure().archive, Some(expected));
     Ok(())
 }
