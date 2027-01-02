@@ -5,6 +5,7 @@
 //! the file.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 mod leftovers;
 mod stub_files;
@@ -103,6 +104,11 @@ fn finished_flows_are_read_from_cold_files_across_a_snapshot_and_restart() -> Te
     let ids = {
         let node = open_with(&path, config)?;
         let ids = finish(&node, "c", 40)?;
+        // A thread of its own writes them, which a busy machine lets wait.
+        let until = Instant::now() + Duration::from_secs(20);
+        while cold_files(&path)?.is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_finished(&node, &ids)?;
         assert!(
             !cold_files(&path)?.is_empty(),
