@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use foldhash::HashSet;
 
-use super::super::model::{PartitionMatch, PartitionScope};
+use super::super::model::{PartitionMatch, PartitionScope, Wake};
 use super::super::{Parked, Woken};
 use super::{Board, PendingWake, retime};
 
@@ -85,10 +85,16 @@ impl Board {
             .collect();
         waiting.sort_unstable();
         for (_, id) in waiting {
-            if let Some(mut entry) = self.unlink(id, now) {
-                let wake = entry.parked.look_again();
-                wakes.push((entry.parked.resume, wake));
-            }
+            let Some(mut entry) = self.unlink(id, now) else {
+                continue;
+            };
+            // What one whose client is gone knew of, the others look for.
+            let wake = if entry.parked.is_cancelled() {
+                Wake::Cancelled
+            } else {
+                entry.parked.look_again()
+            };
+            wakes.push((entry.parked.resume, wake));
         }
     }
 

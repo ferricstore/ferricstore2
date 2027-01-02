@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use wf_application::commands::queue::Partition;
+use wf_application::commands::queue::{Cancellation, Partition};
 
 use super::super::Woken;
 use super::super::model::{PartitionScope, Wake};
@@ -240,5 +240,32 @@ fn when_many_leave_at_once_the_others_look_for_themselves() -> Result<(), String
         assert_eq!(fixture.untold(), 0);
         assert_eq!(fixture.fire(5)?, [(last, Wake::Arrived(told("a")))]);
     }
+    Ok(())
+}
+
+/// One whose client is gone takes nothing for it, also when all look for
+/// themselves before the board asked who is gone.
+#[test]
+fn when_all_look_for_themselves_those_whose_client_is_gone_do_not() -> Result<(), String> {
+    let mut fixture = Fixture::new();
+    for id in 0..3_000 {
+        park_knowing(&mut fixture, id, (1, 5), "a");
+    }
+    for id in 3_000..23_000 {
+        fixture.park(id, |entry| entry.states = vec![b"review".to_vec()]);
+    }
+    let gone = Cancellation::new();
+    fixture.park(23_000, |entry| entry.cancellation = Some(gone.clone()));
+    fixture.park(23_001, |_| {});
+    gone.cancel();
+    let woken = fixture.fire(1)?;
+    let last: Vec<_> = woken
+        .iter()
+        .rev()
+        .take(2)
+        .map(|(id, wake)| (*id, wake))
+        .collect();
+    let expected = [(23_001, &Wake::Retry), (23_000, &Wake::Cancelled)];
+    assert_eq!(last, expected);
     Ok(())
 }
