@@ -310,7 +310,7 @@ fn overflowed_cold_location_warns_once_per_file() -> TestResult {
             },
         })
         .collect();
-    tracing::subscriber::with_default(subscriber, || {
+    wf_test_support::events::heard(subscriber, || {
         for (file, count) in [(7_u64, 5_u64), (8, 3)] {
             for seq in 0..count {
                 let loc = Location {

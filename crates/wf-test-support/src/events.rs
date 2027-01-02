@@ -10,8 +10,10 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
+
+use tracing::Dispatch;
 
 /// The variable naming the directory a test process records its events to.
 pub const VARIABLE: &str = "WF_TEST_EVENTS";
@@ -162,6 +164,20 @@ pub fn record_in(directory: &Path) -> io::Result<Option<PathBuf>> {
     *recording = Some(lines);
     eprintln!("events recorded to {}", path.display());
     Ok(Some(path))
+}
+
+/// Runs `run`, whose events this thread gives to `subscriber`: every one of
+/// them, whatever other tests of the process do meanwhile.
+///
+/// `tracing` decides once for each line of code who wants its events. With one
+/// listener in the process it asks only the thread that comes by first, and
+/// when that is another test's, which listens to nothing, the line is off for
+/// everybody. With two it asks every listener, so a second one stays.
+pub fn heard<T>(subscriber: impl Into<Dispatch>, run: impl FnOnce() -> T) -> T {
+    static SECOND: LazyLock<Dispatch> =
+        LazyLock::new(|| Dispatch::new(tracing_subscriber::registry()));
+    LazyLock::force(&SECOND);
+    tracing::dispatcher::with_default(&subscriber.into(), run)
 }
 
 #[cfg(test)]

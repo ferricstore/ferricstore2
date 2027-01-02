@@ -9,7 +9,7 @@ use std::{
     net::TcpListener,
     process::Command,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -18,6 +18,7 @@ use std::{
 
 use wf_test_support::{
     clock::{ClockError, ManualClock},
+    events::heard,
     fault::{FaultError, MAX_WAIT, fault_barrier},
     ports::loopback,
     resources::TestResources,
@@ -248,5 +249,43 @@ fn a_port_is_left_to_no_child_started_as_it_is_picked() -> TestResult {
         child.wait()?;
     }
     assert_eq!(ports, [], "ports a child kept");
+    Ok(())
+}
+
+/// What was written.
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Lines {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Ok(mut lines) = self.0.lock() {
+            lines.extend_from_slice(bytes);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Another test comes by the same line first, while this one listens. No other
+/// test of this process may listen: then nothing would be lost.
+#[test]
+fn a_line_that_another_thread_says_first_is_heard() -> TestResult {
+    let say = || tracing::info!("said");
+    let lines = Lines::default();
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt().with_writer(move || writer.clone());
+    heard(subscriber.finish(), || {
+        std::thread::spawn(say)
+            .join()
+            .map_err(|_| "the other panicked")?;
+        say();
+        Ok::<_, &str>(())
+    })?;
+    let lines = lines.0.lock().map_err(|_| "poisoned")?.clone();
+    let lines = String::from_utf8(lines)?;
+    assert_eq!(lines.lines().count(), 1, "{lines}");
     Ok(())
 }

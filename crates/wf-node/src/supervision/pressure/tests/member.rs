@@ -229,7 +229,7 @@ fn a_leader_that_hands_on_says_once_that_it_is_short() {
     let lines = Lines::default();
     let writer = lines.clone();
     let log = tracing_subscriber::fmt().with_writer(move || writer.clone());
-    tracing::subscriber::with_default(log.finish(), || {
+    wf_test_support::events::heard(log.finish(), || {
         for _ in 0..3 {
             watcher.disk.look(Instant::now());
             member.group(Some(Common {

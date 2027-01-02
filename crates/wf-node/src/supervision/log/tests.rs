@@ -52,26 +52,24 @@ fn a_full_queue_drops_lines_without_waiting_and_counts_them() {
     );
 }
 
-/// The lines events at `level` make, `OpenRaft`'s among them.
-fn logged(level: Level) -> Vec<String> {
-    let (queue, lines) = Queue::bounded(64);
-    tracing::subscriber::with_default(subscriber(level, queue), || {
-        tracing::debug!("a debug event");
-        tracing::info!(port = 6388, "an info event");
-        tracing::warn!("a warning");
-        tracing::info!(target: "openraft::core", "a vote request");
-        tracing::warn!(target: "openraft::core", "a heartbeat failed");
-        tracing::error!(target: "openraft::core", "a storage error");
-    });
-    let lines: Vec<String> = lines
-        .try_iter()
-        .map(|line| String::from_utf8_lossy(&line).into_owned())
-        .collect();
-    lines
-}
-
 #[test]
 fn events_are_lines_at_the_level_asked_and_openraft_s_errors() {
+    // The lines events at a level make, `OpenRaft`'s among them.
+    let logged = |level: Level| -> Vec<String> {
+        let (queue, lines) = Queue::bounded(64);
+        wf_test_support::events::heard(subscriber(level, queue), || {
+            tracing::debug!("a debug event");
+            tracing::info!(port = 6388, "an info event");
+            tracing::warn!("a warning");
+            tracing::info!(target: "openraft::core", "a vote request");
+            tracing::warn!(target: "openraft::core", "a heartbeat failed");
+            tracing::error!(target: "openraft::core", "a storage error");
+        });
+        lines
+            .try_iter()
+            .map(|line| String::from_utf8_lossy(&line).into_owned())
+            .collect()
+    };
     let info = logged(Level::Info);
     assert_eq!(info.len(), 3, "{info:?}");
     assert!(
