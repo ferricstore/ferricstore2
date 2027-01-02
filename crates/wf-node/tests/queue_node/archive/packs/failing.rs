@@ -104,7 +104,11 @@ fn what_a_stop_left_is_deleted_once_it_is_old() -> TestResult {
     // Another node may be writing it still: its name stays for a while.
     store.hold(None);
     let node = at_once(&path, &store)?;
-    let told = until(&node, |told| Ok(count(told, "audit", "flows")? == 2))?;
+    // Its Flows are gone by then: one that is there still is in two packs.
+    let told = until(&node, |told| {
+        let is = |what: &str| count(told, "audit", what);
+        Ok(is("flows")? == 2 && is("waiting")? == 0)
+    })?;
     assert_eq!(count(&told, "audit", "begun")?, 1);
     assert_eq!(store.names().len(), 3);
     drop(node);

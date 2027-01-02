@@ -189,7 +189,7 @@ pub(super) fn led(ports: &[u16], command: &Value) -> TestResult<Value> {
 }
 
 /// Waits until every member answers `user` with `status`.
-fn everywhere(ports: &[u16], user: &Login, status: u16) -> TestResult {
+pub(super) fn everywhere(ports: &[u16], user: &Login, status: u16) -> TestResult {
     let until = Instant::now() + Duration::from_secs(10);
     let mut seen = Vec::new();
     while Instant::now() < until {

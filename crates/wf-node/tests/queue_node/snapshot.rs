@@ -172,6 +172,14 @@ fn a_damaged_snapshot_or_a_missing_marker_refuses_to_open() -> TestResult {
     Ok(())
 }
 
+/// Where the oldest segment of the log begins.
+fn oldest_segment(directory: &Path) -> TestResult<u64> {
+    let segments = files(&directory.join("log"), ".wfgl")?;
+    let name = segments.first().and_then(|segment| segment.file_name());
+    let begins = name.and_then(|name| name.to_str()?.get(..20));
+    Ok(begins.ok_or("no segment")?.parse()?)
+}
+
 #[test]
 fn automatic_snapshots_keep_the_log_short() -> TestResult {
     let directory = directory("snapshot-auto")?;
@@ -186,23 +194,16 @@ fn automatic_snapshots_keep_the_log_short() -> TestResult {
                 .all(Result::is_ok)
         );
     }
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while files(&directory.join("snapshots"), ".snapshot")?.is_empty() {
         assert!(Instant::now() < deadline, "no automatic snapshot");
         std::thread::sleep(Duration::from_millis(100));
     }
-    let oldest = files(&directory.join("log"), ".wfgl")?
-        .first()
-        .and_then(|segment| {
-            segment
-                .file_name()?
-                .to_str()?
-                .get(..20)?
-                .parse::<u64>()
-                .ok()
-        })
-        .ok_or("no segment")?;
-    assert!(oldest > 0, "no segment was removed");
+    // What the snapshot covers leaves the log after it.
+    while oldest_segment(&directory)? == 0 {
+        assert!(Instant::now() < deadline, "no segment was removed");
+        std::thread::sleep(Duration::from_millis(100));
+    }
     drop(node);
     let node = open_with(&directory, small(4, 2))?;
     assert!(create(&node, &refs(&created))?.iter().all(Result::is_err));

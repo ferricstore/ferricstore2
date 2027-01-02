@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use wf_application::commands::flow::{self, FlowService, Term};
+use wf_application::commands::flow::Term;
 use wf_application::commands::queue::QueueService;
 use wf_node::composition::{BackupConfig, QueueNode, QueueNodeConfig};
 use wf_node::settings::{At, Verb};
@@ -16,7 +16,7 @@ use wf_storage::backup::{Backup, Backups, Moment, identity};
 use wf_storage::log::GroupLogLimits;
 use wf_test_support::ports::loopback;
 
-use super::backup::{busy, create_released_flow, get, now, places, records, soon, to, work};
+use super::backup::{busy, create_released_flow, get, now, places, records, soon, tick, to, work};
 use super::replica::{MEMBERS, config, peers, replica, serving};
 use super::{TestResult, call, claim, create, open_with};
 
@@ -63,17 +63,6 @@ fn backup(backups: &Path, data: &Path) -> TestResult<Backup> {
     Ok(Backups::open(backups)?.only(Some(&id))?)
 }
 
-/// A Flow of a type of its own, so that there is something to back up.
-fn tick(node: &QueueNode, name: &str) -> TestResult {
-    let options = Term::Map(vec![
-        (b"id".to_vec(), Term::text(name)),
-        (b"type".to_vec(), Term::text("ticks")),
-    ]);
-    let command = flow::parse("FLOW.CREATE", &options)?;
-    call(|reply| node.execute(command, reply))??;
-    Ok(())
-}
-
 /// The first moment after this one that the backup of `data` holds, `leader`
 /// getting a Flow now and then as [`super::backup::reached`] has it.
 fn reached(leader: &QueueNode, backups: &Path, data: &Path) -> TestResult<Moment> {
@@ -81,7 +70,7 @@ fn reached(leader: &QueueNode, backups: &Path, data: &Path) -> TestResult<Moment
     let mut at = 0;
     soon("the member's backup reaches the moment", || {
         if at % 20 == 0 {
-            tick(leader, &format!("tick-{time}-{at}"))?;
+            tick(leader)?;
         }
         at += 1;
         let moment = backup(backups, data)?.moment(None)?;
@@ -93,11 +82,8 @@ fn reached(leader: &QueueNode, backups: &Path, data: &Path) -> TestResult<Moment
 /// every 20 entries, but how long that takes is up to its disk: no fixed amount
 /// of work is sure to end with one.
 fn until(leader: &QueueNode, what: &str, mut done: impl FnMut() -> TestResult<bool>) -> TestResult {
-    let time = now()?;
-    let mut at = 0;
     soon(what, || {
-        tick(leader, &format!("until-{time}-{at}"))?;
-        at += 1;
+        tick(leader)?;
         Ok(done()?.then_some(()))
     })
 }

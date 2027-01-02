@@ -5,7 +5,7 @@
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::TestResult;
 use super::issued::{Login, SCALER, ask, claim, led, node};
@@ -116,7 +116,17 @@ fn any_member_of_a_group_issues_renews_and_revokes() -> TestResult {
     // Waits for the group to lead, and for its format level.
     let first = Login::of(&led(&ports, &json!(words))?)?;
     let began = Instant::now();
+    // Each member renews it, often enough whatever else it does meanwhile.
+    let renewed = || -> TestResult {
+        for port in &ports {
+            let renew = json!(["ACL", "RENEW", first.name, "TTL", "8"]);
+            let (status, answer) = ask(*port, Some(&first), &renew)?;
+            assert_eq!((status, &answer["status"]), (200, &json!("ok")), "{answer}");
+        }
+        Ok(())
+    };
     for port in &ports {
+        renewed()?;
         let (_, answer) = ask(*port, None, &json!(words))?;
         assert_eq!(answer["status"], "ok", "{answer}");
         let made = Login::of(&answer)?;
@@ -144,11 +154,7 @@ fn any_member_of_a_group_issues_renews_and_revokes() -> TestResult {
     }
     while began.elapsed() < Duration::from_secs(11) {
         sleep(Duration::from_millis(1_000));
-        for port in &ports {
-            let renew = json!(["ACL", "RENEW", first.name, "TTL", "8"]);
-            let (status, answer): (u16, Value) = ask(*port, Some(&first), &renew)?;
-            assert_eq!((status, &answer["status"]), (200, &json!("ok")), "{answer}");
-        }
+        renewed()?;
     }
     for port in &ports {
         assert_eq!(ask(*port, Some(&first), &json!(["PING"]))?.0, 200);

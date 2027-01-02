@@ -5,7 +5,7 @@ mod model;
 
 use super::*;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// Milliseconds after the node opened, on a wall that started at a million.
 fn at(steady_ms: u64) -> Moment {

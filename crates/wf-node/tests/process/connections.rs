@@ -54,6 +54,21 @@ fn resident_kib(id: u32) -> TestResult<u64> {
     Ok(String::from_utf8(output.stdout)?.trim().parse()?)
 }
 
+/// What the node holds once it gives nothing more back: on a busy machine
+/// its connections go idle later, and its allocator returns later what they
+/// gave back.
+fn settled_kib(id: u32) -> TestResult<u64> {
+    let mut least = resident_kib(id)?;
+    let mut same = 0;
+    while same < 4 {
+        std::thread::sleep(Duration::from_millis(250));
+        let now = resident_kib(id)?;
+        same = if now < least { 0 } else { same + 1 };
+        least = least.min(now);
+    }
+    Ok(least)
+}
+
 /// The client half: opens a round of connections, says how many it holds,
 /// and waits for a line before the next round. It holds them all until
 /// its standard input closes.
@@ -98,13 +113,11 @@ impl ClientHalf {
         })
     }
 
-    /// Waits until the client half holds `count` connections, which have
-    /// then gone idle and given back what a request grew.
+    /// Waits until the client half holds `count` connections.
     fn holds(&mut self, count: u64) -> TestResult {
         let wanted = format!("HELD {count}");
         for line in self.said.by_ref() {
             if line?.trim() == wanted {
-                std::thread::sleep(Duration::from_millis(500));
                 return Ok(());
             }
         }
@@ -128,10 +141,10 @@ impl ClientHalf {
 /// How many KiB the node grew by for a second round of connections.
 fn grown_kib(node: &Child, client: &mut ClientHalf) -> TestResult<u64> {
     client.holds(CONNECTIONS)?;
-    let before = resident_kib(node.id())?;
+    let before = settled_kib(node.id())?;
     client.next_round()?;
     client.holds(CONNECTIONS.saturating_mul(2))?;
-    Ok(resident_kib(node.id())?.saturating_sub(before))
+    Ok(settled_kib(node.id())?.saturating_sub(before))
 }
 
 #[test]

@@ -218,6 +218,10 @@ fn a_page_reaches_the_node_only_under_a_name_it_was_told() -> TestResult {
 #[test]
 fn a_stopping_node_answers_its_waiting_http_claim_and_exits_cleanly() -> TestResult {
     with_node("http-stop", &ON, |node, port| {
+        // Its password is known by then: to check it may take longer than
+        // the claim is given to begin to wait.
+        let ping = r#"{"commands":[["PING"]]}"#;
+        assert_eq!(post(port, Some(DEFAULT), ping)?.0, 200);
         let waiting = std::thread::spawn(move || {
             post(
                 port,

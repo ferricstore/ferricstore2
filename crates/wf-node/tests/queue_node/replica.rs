@@ -109,10 +109,27 @@ fn create(node: &QueueNode, ids: &[String]) -> TestResult<Result<(), ServiceErro
     Ok(outcomes.map(drop))
 }
 
-/// The member whose shards serve, once one does: a probe create succeeds
-/// there and is refused as not led everywhere else.
+/// The member whose shards serve, once one does and, of a group whose members
+/// are all open, once each of them has what it served. One stopped with nothing
+/// of its group yet may not vote until all the others answer (ADR-042), so two
+/// of three would not be enough then.
 pub(super) fn serving(nodes: &BTreeMap<u64, QueueNode>, probe: &str) -> TestResult<u64> {
     let until = Instant::now() + Duration::from_secs(20);
+    let led = served(nodes, probe, until)?;
+    for (id, node) in nodes.iter().filter(|_| nodes.len() == MEMBERS.len()) {
+        while !matches!(state_of(node, probe), Ok(Term::Bin(_))) {
+            if Instant::now() > until {
+                return Err(format!("member {id} never got {probe}").into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    Ok(led)
+}
+
+/// The member that takes a create of `probe`, which is refused as not led
+/// everywhere else.
+fn served(nodes: &BTreeMap<u64, QueueNode>, probe: &str, until: Instant) -> TestResult<u64> {
     let mut refused = None;
     while Instant::now() < until {
         for (id, node) in nodes {

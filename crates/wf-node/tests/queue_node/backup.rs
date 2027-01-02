@@ -3,6 +3,7 @@
 //! be written costs the node nothing but the backup.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -73,11 +74,13 @@ pub(super) fn soon<T>(
 ) -> TestResult<T> {
     let until = Instant::now() + Duration::from_secs(90);
     loop {
-        if let Ok(Some(found)) = look() {
-            return Ok(found);
-        }
+        let last = match look() {
+            Ok(Some(found)) => return Ok(found),
+            Ok(None) => "nothing yet".to_owned(),
+            Err(error) => error.to_string(),
+        };
         if Instant::now() > until {
-            return Err(format!("never: {what}").into());
+            return Err(format!("never: {what}; last: {last}").into());
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -87,26 +90,35 @@ fn backup(backups: &Path) -> TestResult<Backup> {
     Ok(Backups::open(backups)?.only(None)?)
 }
 
+/// Gives `node` a Flow of a type and a name of its own, so that there is
+/// something to back up.
+pub(super) fn tick(node: &QueueNode) -> TestResult {
+    static TICKS: AtomicU64 = AtomicU64::new(0);
+    let id = format!("tick-{}", TICKS.fetch_add(1, Ordering::Relaxed));
+    let options = Term::Map(vec![
+        (b"id".to_vec(), Term::text(&id)),
+        (b"type".to_vec(), Term::text("ticks")),
+    ]);
+    let command = flow::parse("FLOW.CREATE", &options)?;
+    call(|reply| node.execute(command, reply))??;
+    Ok(())
+}
+
 /// The first moment after this one that the backup holds: one in the same
 /// millisecond may have come before it. A node with nothing new adds none, so
 /// this one gets a Flow of another type now and then.
 fn reached(node: &QueueNode, backups: &Path) -> TestResult<Moment> {
     let time = now()?;
-    let mut tick = 0;
+    let mut at = 0;
     soon("the backup reaches the moment", || {
         let moment = backup(backups)?.moment(None)?;
         if moment.time > time {
             return Ok(Some(moment));
         }
-        if tick % 20 == 0 {
-            let options = Term::Map(vec![
-                (b"id".to_vec(), Term::text(&format!("tick-{time}-{tick}"))),
-                (b"type".to_vec(), Term::text("ticks")),
-            ]);
-            let command = flow::parse("FLOW.CREATE", &options)?;
-            call(|reply| node.execute(command, reply))??;
+        if at % 20 == 0 {
+            tick(node)?;
         }
-        tick += 1;
+        at += 1;
         Ok(None)
     })
 }

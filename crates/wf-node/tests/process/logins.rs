@@ -192,9 +192,11 @@ impl Native {
     }
 
     /// Waits until the node closes the connection, reading what it still
-    /// answers; how long that took.
+    /// answers; how long that took. The longest of [`LASTS`] may be ahead.
     pub(super) fn closed(&mut self) -> TestResult<Duration> {
         let waiting = Instant::now();
+        self.stream
+            .set_read_timeout(Some(Duration::from_secs(60)))?;
         while self.answer()?.is_some() {}
         Ok(waiting.elapsed())
     }

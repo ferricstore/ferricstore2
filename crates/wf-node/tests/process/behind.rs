@@ -7,7 +7,7 @@ use serde_json::json;
 
 use super::data_dir;
 use super::group::{Members, members};
-use super::issued::{Login, ask, led};
+use super::issued::{Login, ask, everywhere, led};
 use super::logins::Native;
 use super::{TestResult, http};
 
@@ -26,6 +26,22 @@ fn open(port: u16, password: Option<&str>) -> TestResult<Option<(u16, String)>> 
     client.answer()
 }
 
+/// What [`open`] gets once the member has caught up: until then it says to
+/// try again.
+fn open_caught_up(port: u16, password: &str) -> TestResult<(u16, String)> {
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (status, why) = open(port, Some(password))?.ok_or("closed")?;
+        if !why.contains("not reached its group") {
+            return Ok((status, why));
+        }
+        if Instant::now() > until {
+            return Err(format!("not caught up: {why}").into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// A group whose `default` has a password, and its members' HTTP ports.
 fn guarded(tag: &str) -> TestResult<(std::path::PathBuf, Members)> {
     let root = data_dir(tag)?;
@@ -36,6 +52,13 @@ fn guarded(tag: &str) -> TestResult<(std::path::PathBuf, Members)> {
         &json!(["ACL", "SETUSER", "default", "on", ">s3cret"]),
     )?;
     assert_eq!(set["status"], "ok", "{set}");
+    // One that had nothing of the group yet would not vote after a restart
+    // until all the others answer it (ADR-042).
+    let user = Login {
+        name: "default".to_owned(),
+        password: "s3cret".to_owned(),
+    };
+    everywhere(&ports, &user, 200)?;
     Ok((root, group))
 }
 
@@ -64,7 +87,7 @@ fn a_member_that_has_not_caught_up_lets_no_one_in() -> TestResult {
         );
     }
     group.start(2, Vec::new())?;
-    let (status, why) = open(port, Some("s3cret"))?.ok_or("closed")?;
+    let (status, why) = open_caught_up(port, "s3cret")?;
     assert_eq!(status, 0, "{why}");
     let (status, why) = open(port, Some("wrong"))?.ok_or("closed")?;
     assert!(status != 0 && why.contains("WRONGPASS"), "{status} {why}");
