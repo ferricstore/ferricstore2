@@ -7,7 +7,7 @@ use wf_application::commands::queue::Cancellation;
 
 use super::super::model::{ArrivalPartition, WaiterAction};
 use super::super::preferring::rank;
-use super::super::{Arrival, Wake, Woken};
+use super::super::{Arrival, Parked, Wake, Woken};
 use super::{Board, PendingWake};
 
 impl Board {
@@ -161,6 +161,23 @@ impl Board {
             *remaining = remaining.saturating_sub(1);
         }
         wakes.push((removed.parked.resume, wake));
+    }
+
+    /// Ends a claim that parks when its client is gone. Flows that came since it
+    /// looked are seen by nobody then, if those woken for them took what this one
+    /// was woken for: the next waiter looks in its place.
+    pub(super) fn end_unseen(
+        &mut self,
+        leaving: &mut Parked,
+        now: Instant,
+        wakes: &mut Vec<PendingWake>,
+    ) {
+        let missed = self.epochs.epoch_for(&leaving.flow_type) != leaving.epoch;
+        if let Some(woken) = leaving.woken.take_if(|_| missed) {
+            self.arrived_one(&Arc::new(woken.arrival.one()), now, wakes);
+        } else {
+            self.hand_on(leaving);
+        }
     }
 
     #[cfg(test)]

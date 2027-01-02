@@ -112,7 +112,8 @@ pub(crate) struct Parked {
     pub(crate) deadline: Option<Instant>,
     /// The earliest time a matching Flow falls due, if known.
     pub(crate) due: Option<Instant>,
-    /// The arrival that told of `due`, if one did.
+    /// The arrival it was woken for, if any. While it waits, kept only as what
+    /// told of `due`: it saw all there was else.
     pub(crate) woken: Option<Woken>,
     /// Which Flows it may take, as a number other than 0: claims with the same
     /// one may take the same.
@@ -166,7 +167,7 @@ impl Parked {
             epoch,
             deadline,
             due,
-            woken: woken.filter(|_| due.is_some()),
+            woken,
             takes,
             tag: 0,
             cancellation: request.cancellation.clone(),
@@ -202,7 +203,8 @@ impl Parked {
         }
     }
 
-    /// Looks again, now that what it knows of is due.
+    /// Looks again, now that what it knows of is due or that more came. It still
+    /// has to leave the Flow it was woken for to others if it takes another.
     pub(super) fn look_again(&mut self) -> Wake {
         self.woken.take().map_or(Wake::Retry, Wake::Arrived)
     }
@@ -333,6 +335,14 @@ pub(crate) struct Arrival {
 }
 
 impl Arrival {
+    /// One Flow of it.
+    pub(super) fn one(&self) -> Self {
+        Self {
+            count: 1,
+            ..self.clone()
+        }
+    }
+
     /// Merges an [`Arrival`] into `out`, coalescing identical
     /// `(flow_type, state, priority, partition, lost)` keys by summing `count`.
     pub(crate) fn merge(out: &mut Vec<Self>, arrival: Self) {

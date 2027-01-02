@@ -265,6 +265,28 @@ forever on that.
   build then met it too, on GitHub's machines: once in 153,408 cases. With all
   four fixed it left none in 92,160, which alone would not prove the last one:
   tests of their own open each of the four gaps.
+- A claim remembers what it was woken for until it waits again (2 Jan 2027).
+  Among claims for the same work, one that takes another Flow than it was woken
+  for tells nobody: whoever was woken for that Flow finds this one. So that
+  claim may not forget it. It did in two cases, and the Flow waited beside the
+  other claims until more work came or their `block_ms` ran out:
+  - *Its client went away while it looked.* Claim 1 is woken for Flow A, and a
+    slow machine holds it up. Meanwhile the lease of Flow B ends, which wakes
+    claim 2, and claim 2 takes A. Claim 1 finds A gone. It would see B if it
+    looked again, as more came since it looked. But its client is gone, so it
+    ended there, and nobody knew of B. Now it wakes the next claim if more came
+    since it looked (`Board::end_unseen`).
+  - *It looked again, and took over a Flow whose lease had just ended.* That one
+    had woken nobody yet, so the next claim has to look (`Woken::left_by`). But
+    the claim had forgotten that it was woken for anything.
+
+  Since 0.2.12. A claim that waits has seen all there was, and forgets it then.
+  The first is the one that failed on GitHub's machines: once in 124 runs of the
+  whole test program, as they were measured for ADR-070. A build that holds
+  claims up between two looks left a Flow in 9 of 1,200 cases of 50 rounds, each
+  just like that one: claimed once, its lease over, its state `running`. With
+  the fix it left none in 2,040. Both have tests of their own
+  (`waiters/tests/again.rs`).
 - What a claim that leaves hands on is bounded (2 Jan 2027). Flows that no waiter
   was found for yet are kept until the search goes on. When many claims leave at
   once, as a listener stops, that list could grow with each of them. With more

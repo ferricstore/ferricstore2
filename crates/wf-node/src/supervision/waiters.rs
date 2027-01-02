@@ -175,12 +175,8 @@ impl Waiters {
         if !self.epochs.has_parked(&arrival.flow_type) {
             return;
         }
-        let one = Arrival {
-            count: 1,
-            ..arrival.clone()
-        };
         // Only a stopped node has no waiter thread.
-        let _stopped = self.sender.send(Message::Arrived(vec![one]));
+        let _stopped = self.sender.send(Message::Arrived(vec![arrival.one()]));
     }
 
     /// Whether a claim `woken` for an arrival leaves it to others when it ends

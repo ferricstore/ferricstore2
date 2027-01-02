@@ -299,8 +299,9 @@ fn round(
         );
         flows.insert(id, left);
     }
-    // A worker goes away as its work arrives.
+    // A worker goes away as its work arrives, or once it was woken for it.
     let gone = usize::try_from(rng.below(10))?;
+    std::thread::sleep(Duration::from_millis(rng.below(4) * 2));
     if let Some((_, stop)) = waiting.claims.get(&gone) {
         stop.cancel();
     }

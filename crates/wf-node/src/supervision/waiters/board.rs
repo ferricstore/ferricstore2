@@ -79,7 +79,7 @@ impl Board {
             woken.before = woken.before.max(self.slab.next_seq());
         }
         if parked.is_cancelled() {
-            self.hand_on(&mut parked);
+            self.end_unseen(&mut parked, now, wakes);
             wakes.push((parked.resume, Wake::Cancelled));
             return;
         }
@@ -122,7 +122,10 @@ impl Board {
         self.insert(parked, Some(bucket));
     }
 
-    fn insert(&mut self, parked: Parked, bucket: Option<usize>) {
+    fn insert(&mut self, mut parked: Parked, bucket: Option<usize>) {
+        if parked.due.is_none() {
+            parked.woken = None;
+        }
         let (id, seq) = self.slab.alloc();
         if let Some(at) = parked.timer() {
             self.timers.insert((at, id));

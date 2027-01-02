@@ -64,6 +64,11 @@ impl Fixture {
         take_log(&self.log)
     }
 
+    /// What the claims were told since the last look.
+    pub(super) fn told(&self) -> Result<Vec<(usize, Wake)>, String> {
+        take_log(&self.log)
+    }
+
     /// How many Flows that waiters which left knew of nobody was told of yet.
     pub(super) fn untold(&self) -> usize {
         self.board.untold()
