@@ -10,6 +10,8 @@ each finding, is under [Second review](#second-review) and [Third review](#third
 [ADR-047](047-a-format-level-for-rolling-upgrades.md) (format level 4).
 Amended by [ADR-064](064-a-temporary-login-renews-itself.md) (30 Dec 2026): a login may renew itself
 up to a last end, a renewal never shortens one, and any member of a group takes the commands.
+Amended by [ADR-071](071-a-connection-says-goodbye.md) (2 Jan 2027): a connection closed with its login
+is told so, and its client reads every answer written before.
 
 ## Context
 
