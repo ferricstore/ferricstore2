@@ -150,17 +150,10 @@ fn served(nodes: &BTreeMap<u64, QueueNode>, probe: &str, until: Instant) -> Test
     }
     let seen: Vec<_> = nodes
         .iter()
-        .map(|(id, node)| {
-            (
-                *id,
-                node.route().map(|route| (route.leader, route.term)),
-                node.poisoned(),
-                node.lost(),
-            )
-        })
+        .map(|(id, node)| (*id, node.poisoned(), node.lost(), node.measure().group))
         .collect();
     Err(format!(
-        "no member serves {probe}: (member, (leader, term), poisoned, lost) {seen:?}, last refusal {refused:?}"
+        "no member serves {probe}: (member, poisoned, lost, its group) {seen:?}, last refusal {refused:?}"
     )
     .into())
 }
