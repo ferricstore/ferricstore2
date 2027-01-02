@@ -182,7 +182,7 @@ require the complete dependency audit.
 
 ## Proven twins (ADR-040)
 
-`scripts/check.sh` runs Verus on `crates/wf-proofs` after `cargo arch`: the
+`scripts/check.sh` runs Verus on `crates/wf-proofs`, in its part `lint`: the
 pinned release in `.tools/verus` (installed by `scripts/install-verus.sh`,
 which checks the archive's SHA-256), on Rust 1.100.1. A missing or different
 release fails the wrapper with the install commands. The twins are also built

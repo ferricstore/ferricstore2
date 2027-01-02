@@ -262,8 +262,9 @@ forever on that.
   then showed the second and the third. In that build, without these two
   fixed, 2 of 1,344 cases of 300 rounds left a Flow; with all three, none of
   3,456 did. The fourth came from the review of these fixes, by reading. The same
-  build then met it too, on GitHub's machines: once in 154,944 cases. Tests of
-  their own open each of the four gaps.
+  build then met it too, on GitHub's machines: once in 153,408 cases. With all
+  four fixed it left none in 92,160, which alone would not prove the last one:
+  tests of their own open each of the four gaps.
 - What a claim that leaves hands on is bounded (2 Jan 2027). Flows that no waiter
   was found for yet are kept until the search goes on. When many claims leave at
   once, as a listener stops, that list could grow with each of them. With more

@@ -37,11 +37,33 @@ Install the pinned compiler components and audit tool from the repository root:
 
 ```bash
 rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy
-cargo +1.99.0 install cargo-deny --version 0.20.2 --locked --root .tools
+bash scripts/install-cargo-deny.sh
 rustup toolchain install 1.100.1 --profile minimal
 bash scripts/install-verus.sh
 bash scripts/check.sh
 ```
+
+The wrapper's checks are in five parts, and it runs those it is asked for
+([ADR-070](adr/070-the-checks-run-side-by-side.md)): `lint`, `simulation`,
+`node` (the tests of `wf-node`), `crates` (the tests of every other crate) and
+`release`. Without a name it runs all of them, which is what a change needs:
+
+```bash
+bash scripts/check.sh lint crates
+```
+
+While working on a change, the quickest way to run tests is:
+
+```bash
+bash scripts/test-local.sh                # the whole workspace
+bash scripts/test-local.sh -p wf-node     # these packages
+```
+
+It runs the test programs side by side and gives them a disk in memory. A Mac
+takes milliseconds for a write that must be on disk, and some tests make
+thousands: `snapshot_recovery` took 278 seconds on its disk and 18 in memory.
+It leaves nothing on the real disk. It is not the gate: CI
+runs the same tests on real disks.
 
 The consensus tests hold two rules to proven twins in `crates/wf-proofs`
 ([ADR-040](adr/040-proven-twins-of-consensus-rules.md)). The wrapper runs
@@ -54,6 +76,8 @@ another release. Verus is a check tool only: nothing of it is built into, or
 needed by, the `ferricstore2` binary.
 
 The audit tool belongs in `.tools`, never a global installation for these checks.
+`scripts/install-cargo-deny.sh` downloads its release for the host and refuses an
+archive whose SHA-256 differs from the one it pins.
 The advisory database and its lock also live under the ignored repository-local
 `.tools/advisory-dbs`, as configured by `deny.toml`; run individual audits from
 the repository root. Normal RustSec fetching remains enabled. This location
@@ -71,20 +95,30 @@ an unavailable prerequisite is a failed check. Keep `Cargo.lock` in version
 control with the workspace; checks use `--locked` and cannot resolve a new
 dependency graph.
 
-CI calls the same wrapper on both hosts. It runs formatting; Python bookkeeping
-regressions; the console's script tests; warnings-denied,
-locked workspace check and Clippy on all targets; workspace tests; doctests;
-documentation with warnings denied; `cargo arch`; Verus on `crates/wf-proofs`;
-`cargo reference`; and all four
-`cargo-deny` checks (advisories, bans, licenses and sources); then it builds
-the release `ferricstore2` binary. `CARGO_BUILD_WARNINGS`
-is set to `deny`, and rustdoc receives `-D warnings`. A failure stops the wrapper.
+CI calls the same wrapper on both hosts, its parts side by side: `lint` and
+`simulation` share a runner, and each other has its own
+(`.github/workflows/check.yml`). `lint` runs formatting;
+Python bookkeeping regressions; the console's script tests; warnings-denied,
+locked Clippy on all targets, which reports the compiler's own warnings too;
+documentation with warnings denied; Verus on `crates/wf-proofs`; and all four
+`cargo-deny` checks (advisories, bans, licenses and sources). `simulation` runs
+the seeds of every change (ADR-041). `node` and `crates` run the workspace's
+tests and doctests, the architecture rules (`cargo arch`) among them, and
+`crates` then runs `cargo reference` and `cargo progress`.
+`release` builds the release `ferricstore2` binary. `CARGO_BUILD_WARNINGS`
+is set to `deny`, and rustdoc receives `-D warnings`. A failure stops what its
+runner has left, and the other runners go on. `tests/lint/test_check_parts.py` holds that CI leaves no part out.
+
+`scripts/run-tests.sh` runs the tests: cargo builds the test programs once, then
+four run at a time, eight tests in each (`WF_TEST_PROGRAMS`, `WF_TEST_THREADS`),
+started as cargo would start them. It fails when one that was built was not
+started. It prints a line for each program, and of a failed one what the test
+harness says of its failures.
 
 CI is the per-commit gate. A change is committed, pushed to the `gate`
-branch, and goes to `main` as the same commit once both hosts passed there.
-The full run takes about 15 minutes on GitHub's runners; on a Mac whose
-security scan holds each fresh test binary, the same checks no longer fit
-in two hours.
+branch, and goes to `main` as the same commit once every job passed there.
+The full run takes about 7 minutes on GitHub's runners. A tag starts no checks:
+`release.yml` publishes only a commit that `check.yml` passed.
 
 ## Examples in the documentation
 
@@ -94,7 +128,11 @@ that starts with `>` is a command, and what follows is the answer it gave.
 sends its commands in order and compares the answers. Times, lease tokens
 and generated ids may differ; everything else is as the page shows it. A
 failure prints the page, the command, the answer in the page and the node's,
-so a changed answer is corrected by copying the node's.
+so a changed answer is corrected by copying the node's. A line
+`# wait 300 ms: ...` waits. A busy machine may take longer, so the command after
+it is asked again, for 30 seconds at most, until it answers what the page shows.
+That is done only while it changes nothing: a read, a claim that got no Flow, or
+one that was refused.
 
 ```bash
 cargo test -p wf-node --test documentation
@@ -158,12 +196,14 @@ command that runs that seed alone, which prints the history of each of its
 runs. Long runs pass since `OpenRaft` 0.10.2 (ADR-041, step 7), and
 `.github/workflows/simulation.yml` runs one on main every morning (04:47 UTC,
 or by hand with the seeds to run): 2,000 seeds, a new block each day, the
-day's number since 1970 times 2,000 onward (ADR-041, step 8). A seed it finds
+day's number since 1970 times 2,000 onward (ADR-041, step 8), in four jobs that
+each take a quarter of them. A seed it finds
 broken fails the job; its log names the seed and the command that runs it alone.
 
 ```bash
 bash scripts/simulate-seeds.sh 1000..3000
 bash scripts/simulate-seeds.sh 1029
+bash scripts/simulate-seeds.sh 1000..3000 2/4   # the second of four shares
 ```
 
 Groups of real processes run histories
@@ -205,8 +245,8 @@ directory, as `m1/disk.tar.gz`: the disk image, which `mount -o loop` opens on
 Linux. On Linux the script uses the node cargo builds; elsewhere it first
 builds a Linux one into `target/linux/`, in a container capped at 12 GB. The
 members' image, Ubuntu 24.04 with its libfaketime and nftables packages, is
-built on first use, which needs the Ubuntu archive. CI runs it on Linux after
-`scripts/check.sh`; GitHub's macOS runners have no Docker. `WF_HISTORY_KEEP=1`
+built on first use, which needs the Ubuntu archive. CI runs it on Linux
+beside the parts of `scripts/check.sh`; GitHub's macOS runners have no Docker. `WF_HISTORY_KEEP=1`
 keeps a run's directory and `history.txt` even when it passed. A member's log
 shows its shifted clock.
 
@@ -217,7 +257,7 @@ WF_HISTORY_SECONDS=300 WF_HISTORY_RUNS=3 bash scripts/histories-containers.sh
 
 `.github/workflows/histories.yml` runs longer ones of both kinds on main every
 morning (05:37 UTC, or by hand from a given first seed): five runs of 120
-seconds of each kind, each kind on a Linux runner of its own, the processes on
+seconds of each kind, each run on a Linux runner of its own, the processes on
 a release build and the containers on a debug one, from a new block of seeds
 each day, the day's number since 1970 times five onward (ADR-045, step 3). A
 failed run fails the job, whose artifact keeps that run's directory for 14

@@ -53,3 +53,6 @@ The test run, not compiling, is most of `scripts/check.sh`. `state_store`
 the floor; their longest tests are fault-injection runs of 55-71 s. Making them
 faster means changing those tests and is a separate decision. CI still has no
 build cache and compiles cargo-deny from source on every run.
+
+Since 2 Jan 2027 ([ADR-070](070-the-checks-run-side-by-side.md)) the test programs run side by side, and
+cargo-deny is a pinned download.
