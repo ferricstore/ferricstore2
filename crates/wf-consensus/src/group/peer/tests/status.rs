@@ -39,7 +39,10 @@ fn a_member_that_just_started_says_what_its_log_holds() -> TestResult {
             return Err("no status".into());
         };
         assert!(held.last_log.is_some_and(|last| last > 0), "{held:?}");
-        assert_eq!((held.vote.term, held.vote.member), (1, 1), "{held:?}");
+        // It voted for itself in the first term, and on a slow machine it may
+        // have stood again by now. One that did not look says term 0.
+        assert!(held.vote.term >= 1, "{held:?}");
+        assert_eq!(held.vote.member, 1, "{held:?}");
         raft.shutdown().await?;
         drop(store);
         Ok(())
