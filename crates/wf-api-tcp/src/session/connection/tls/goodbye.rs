@@ -30,44 +30,66 @@ impl<S: DuplexStream> DuplexConn<S> {
         }
     }
 
-    /// Tells the client the end, once, and reads on until it hangs up, its
-    /// time is over or it sent more than it may.
-    pub(super) fn poll_goodbye(&mut self, cx: &mut TaskContext<'_>) -> Poll<Step> {
-        let ReadStage::Eof { mut unread, until } = self.stage else {
+    /// Gives back what the connection held for its requests, and begins to
+    /// say goodbye: every answer is written.
+    pub(super) fn begin_goodbye(&mut self, cx: &mut TaskContext<'_>) -> Poll<Step> {
+        let ReadStage::Eof { unread } = self.stage else {
             return Poll::Ready(Step::Exit);
         };
+        self.frames.release_all();
+        self.batch_ops = Vec::new();
+        self.out.shrink_idle();
+        self.budget.release_idle_reserves();
         let now = TokioInstant::now();
-        let until = until.unwrap_or_else(|| now.checked_add(TELLING).unwrap_or(now));
+        self.stage = ReadStage::Goodbye {
+            unread,
+            until: now.checked_add(TELLING).unwrap_or(now),
+            told: false,
+        };
+        self.poll_goodbye(cx)
+    }
+
+    /// Tells the client the end, and reads on until it hangs up, its time
+    /// is over or it sent more than it may. A client that hangs up is told
+    /// all the same: it may read on what was sent before.
+    pub(super) fn poll_goodbye(&mut self, cx: &mut TaskContext<'_>) -> Poll<Step> {
+        let ReadStage::Goodbye {
+            unread,
+            until,
+            told,
+        } = &mut self.stage
+        else {
+            return Poll::Ready(Step::Exit);
+        };
+        let until = *until;
         // A client that sends without a pause may use up the turn of the
         // task, and no timer fires then.
-        if now >= until {
+        if TokioInstant::now() >= until {
             return Poll::Ready(Step::Exit);
         }
-        let told = Pin::new(&mut self.stream).poll_shutdown(cx);
-        if matches!(told, Poll::Ready(Err(_))) {
-            return Poll::Ready(Step::Exit);
+        if !*told {
+            match Pin::new(&mut self.stream).poll_shutdown(cx) {
+                Poll::Ready(Ok(())) => *told = true,
+                Poll::Ready(Err(_)) => return Poll::Ready(Step::Exit),
+                // What was written before fills the way to the client.
+                Poll::Pending => {}
+            }
         }
-        while unread > 0 {
+        while *unread > 0 {
             let mut bytes = [0_u8; DROPPED_AT_ONCE];
             let mut dropped = ReadBuf::new(&mut bytes);
             match Pin::new(&mut self.stream).poll_read(cx, &mut dropped) {
                 Poll::Ready(Ok(())) if !dropped.filled().is_empty() => {
                     let got = u64::try_from(dropped.filled().len()).unwrap_or(u64::MAX);
-                    unread = unread.saturating_sub(got);
+                    *unread = unread.saturating_sub(got);
                 }
-                Poll::Ready(_) => return Poll::Ready(Step::Exit),
-                Poll::Pending if self.poll_deadline(until, cx) => {
-                    return Poll::Ready(Step::Exit);
-                }
-                Poll::Pending => {
-                    self.stage = ReadStage::Eof {
-                        unread,
-                        until: Some(until),
-                    };
-                    return Poll::Pending;
-                }
+                Poll::Ready(_) => *unread = 0,
+                Poll::Pending => break,
             }
         }
-        Poll::Ready(Step::Exit)
+        if (*told && *unread == 0) || self.poll_deadline(until, cx) {
+            return Poll::Ready(Step::Exit);
+        }
+        Poll::Pending
     }
 }

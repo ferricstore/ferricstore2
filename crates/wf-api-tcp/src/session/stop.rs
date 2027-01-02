@@ -45,6 +45,17 @@ impl Stop {
         Self(None)
     }
 
+    /// A stop that a test brings about: by calling what it gets beside it,
+    /// with the grace.
+    #[cfg(test)]
+    pub(super) fn on_call() -> (impl Fn(Duration), Self) {
+        let (stage, seen) = watch::channel(Stage::Serving);
+        let go = move |grace| {
+            stage.send_replace(Stage::Going(grace));
+        };
+        (go, Self(Some(seen)))
+    }
+
     /// Resolves once the server stops taking connections; never for one
     /// that does not.
     pub(super) async fn closing(self) {

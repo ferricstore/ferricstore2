@@ -185,7 +185,8 @@ impl TlsOut {
         drain_eof: bool,
         vectored: bool,
     ) -> Drain {
-        if let Some(grace) = self.told.told() {
+        // A client whose connection ends anyway is not told to go.
+        if !drain_eof && let Some(grace) = self.told.told() {
             let frame = stop::goaway(grace);
             if !frame.is_empty() {
                 self.frames.push(ReplyFrame::from_vec(frame));

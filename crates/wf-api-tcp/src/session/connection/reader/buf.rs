@@ -108,6 +108,12 @@ impl FrameBuf {
         self.end().saturating_sub(self.pos())
     }
 
+    /// Gives back both buffers with what is in them: no request is read now.
+    pub(in super::super) fn release_all(&mut self) {
+        (self.buf, self.scratch) = (Vec::new(), Vec::new());
+        (self.pos, self.end, self.scratch_filled) = (0, 0, 0);
+    }
+
     /// The bytes the reader's buffers hold.
     #[cfg(test)]
     pub(in super::super) fn held_bytes(&self) -> usize {

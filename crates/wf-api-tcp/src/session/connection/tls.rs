@@ -142,12 +142,14 @@ impl<S: DuplexStream> DuplexConn<S> {
     }
 
     fn enter_eof(&mut self) {
-        if matches!(self.stage, ReadStage::Eof { .. }) {
+        if matches!(
+            self.stage,
+            ReadStage::Eof { .. } | ReadStage::Goodbye { .. }
+        ) {
             return;
         }
         self.stage = ReadStage::Eof {
             unread: self.reads_on(),
-            until: None,
         };
         if let Some(subscriptions) = self.context.subscriptions.take() {
             subscriptions.cancel_all();
@@ -256,7 +258,6 @@ impl<S: DuplexStream> DuplexConn<S> {
         // It was never let in.
         self.stage = ReadStage::Eof {
             unread: READ_MEANWHILE,
-            until: None,
         };
     }
 
@@ -299,6 +300,9 @@ impl<S: DuplexStream> DuplexConn<S> {
             if self.poll_closed(cx) {
                 return Poll::Ready(Step::Exit);
             }
+            if matches!(self.stage, ReadStage::Goodbye { .. }) {
+                return self.poll_goodbye(cx);
+            }
             let drain_eof = matches!(self.stage, ReadStage::Eof { .. });
             match self.out.poll_drive(
                 &mut self.stream,
@@ -311,7 +315,7 @@ impl<S: DuplexStream> DuplexConn<S> {
                     self.budget.close();
                     return Poll::Ready(Step::Exit);
                 }
-                Poll::Ready(OutResult::Finished) => return self.poll_goodbye(cx),
+                Poll::Ready(OutResult::Finished) => return self.begin_goodbye(cx),
                 Poll::Pending => {}
             }
             if drain_eof {
