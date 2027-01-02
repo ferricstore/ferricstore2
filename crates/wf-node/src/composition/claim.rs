@@ -44,6 +44,7 @@ pub(crate) use packed::{
 use prefer::start_windows;
 use round::{
     Gather, ShardSet, answer, arrive, claimable, gather, next_shares, pass_on, soonest, to_ask,
+    told,
 };
 pub(crate) use round::{blocking_from_ms, named, packed_named};
 
@@ -308,12 +309,7 @@ fn peek(router: &Router, run: Box<ClaimRun>) {
 
 fn peeked_round(mut run: Box<ClaimRun>, parts: &[(usize, usize, Peeked)]) {
     run.due = soonest(run.due, parts, Instant::now());
-    for (index, _, peeked) in parts {
-        run.timed.mark(*index);
-        if peeked.available == 0 {
-            run.exhausted.mark(*index);
-        }
-    }
+    told(parts, (&mut run.exhausted, &mut run.timed));
     let counts = claimable(&run.request, parts);
     let Some(router) = run.router.upgrade() else {
         return fail(*run, ServiceError::Unavailable);

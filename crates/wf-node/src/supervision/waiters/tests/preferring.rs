@@ -184,7 +184,7 @@ fn takes_distinguishes_governance_shard_with_same_scope() {
 }
 
 #[test]
-fn find_untold_bounds_scan_across_many_non_matching_waiters() -> Result<(), String> {
+fn a_time_is_handed_on_past_however_many_wait_for_other_work() -> Result<(), String> {
     type ScanResult = Result<(Option<Instant>, Vec<(usize, Wake)>), String>;
     let run = |non_matching: usize| -> ScanResult {
         let mut fixture = Fixture::new();
@@ -197,6 +197,7 @@ fn find_untold_bounds_scan_across_many_non_matching_waiters() -> Result<(), Stri
         departing.due = Some(due);
         departing.woken = Some(Woken {
             arrival: Arc::new(arr),
+            before: u64::MAX,
         });
         fixture.board.park(departing, t0);
         for id in 1..=non_matching {
@@ -227,13 +228,11 @@ fn find_untold_bounds_scan_across_many_non_matching_waiters() -> Result<(), Stri
         Ok((next, woken))
     };
 
-    let (capped_timer, capped_woken) = run(300)?;
-    assert_eq!(capped_timer, None);
-    assert_eq!(capped_woken, Vec::new());
-
-    let (handed_timer, handed_woken) = run(10)?;
-    assert!(handed_timer.is_some());
-    assert_eq!(handed_woken, vec![(9_999, Wake::Retry)]);
+    for others in [10, 300, 5_000] {
+        let (timer, woken) = run(others)?;
+        assert!(timer.is_some(), "{others}");
+        assert_eq!(woken, [(9_999, Wake::Retry)], "{others}");
+    }
     Ok(())
 }
 

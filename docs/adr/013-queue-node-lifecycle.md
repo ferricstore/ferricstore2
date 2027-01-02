@@ -192,7 +192,7 @@ forever on that.
     (`waiters/mixed.rs`), and only there does a claim compare what it took. A
     fleet whose waiters all want the same work gets no extra wakes. A Flow
     reclaimed from a lost worker may have woken nobody yet, so a claim that took
-    only those compares them too.
+    only those wakes the next. Corrected on 2 Jan 2027, below.
   - *A claim that ends with nothing* passes its wake on: its time was up, it was
     cancelled, or its policy was removed before it looked. One that an error
     refused does not. That error, a full shard or a running limit with no place
@@ -203,13 +203,57 @@ forever on that.
   - *A Flow that falls due later* wakes a waiter, which parks again until then
     and keeps the arrival. If it leaves before that, both go to the longest
     parked waiter that can take the Flow and would not look by then
-    (`Board::hand_on`). A waiter keeps the soonest time it is told; the one that
-    this displaces goes to the next.
+    (`waiters/board/untold.rs`). A waiter keeps the soonest time it is told; the
+    one that this displaces goes to the next. Corrected on 2 Jan 2027, below.
   - *A waiter woken beside another* (a listed auto bucket or a client's own
     clock) has nothing to pass on.
 
   A claimed Flow carries its priority, and whether it was reclaimed, inside the
   node for this; no reply shows either.
+- A scheduled Flow is handed on to a claim that can take it (2 Jan 2027). The
+  waiter that knows of it may leave before it falls due. What it knew was lost
+  in two cases, and the Flow then waited beside a claim that could take it,
+  until another arrived or the claim's `block_ms` ran out. Since 0.2.12.
+  - *It went to a claim that only might take it.* One that lists automatic
+    partitions is not told which of them the Flow is in. If it was in another,
+    the claim looked when it fell due, found nothing and told nobody. Now the
+    Flow goes to the first that is sure to be able to take it. Those before it
+    that only might look then too, beside it, as they do when a Flow arrives.
+  - *The search stopped after 256 waiters, or 64 that look sooner.* More than
+    that may wait for other states of the same type. The search now ends only
+    where it has to: a claim that parked after the one that leaves looked no
+    earlier, so it knows of the same Flows (`Woken::before`).
+  - *What it costs.* With 10,000 idle claims for the same work it looks at the
+    first one only: 1.2 to 1.6 us for each Flow that falls due later, where it
+    took up to 24 us. Beside 5,000 idle claims for other work, an arrival passes
+    them all to find its waiter, and handing on passes them once more: 180 us in
+    place of 90. After about 16,000 waiters the thread does its other work
+    before it goes on.
+- Who takes over a lost worker's Flow wakes the next claim (2 Jan 2027). Two
+  workers are lost at about the same time. Shard 1 tells of its Flow first, and
+  wakes a claim. By the time that looks, the lease on shard 2 has ended too, and
+  it takes that Flow. Shard 2 has not told of it yet and never will: it has a new
+  lease. The claim used to compare the two, found them alike, and kept its wake,
+  so the Flow of shard 1 waited beside the other claims until more work came or
+  their `block_ms` ran out. Since 0.2.12. Now a Flow taken over never counts as
+  the one the claim was woken for (`Woken::left_by`). Nobody can tell whether it
+  was, so each take-over wakes one more claim, which looks once and waits again.
+- A claim asks a shard again that gave it nothing a moment too early (2 Jan
+  2027). A claim looks as a Flow falls due, and its shard, a millisecond behind,
+  gives nothing. The claim then asks every shard what it has: this one now has
+  the Flow, and another has one as well. It tries the other, and somebody else
+  is faster. It used to stop there, as the first shard had given nothing, and
+  waited beside its Flow. The end of a lease could be missed the same way. Since
+  0.2.12. Now what a shard says last is what counts (`claim/round.rs`, `told`).
+- How these three were found (2 Jan 2027). A test lets claims of every kind wait,
+  has Flows arrive and workers be lost, and fails if a Flow is left beside a
+  claim that can take it (`no_flow_waits_beside_a_claim_that_can_take_it`). It
+  failed now and then on GitHub's machines. Of 76,800 cases, 6 left a Flow
+  waiting. With the first fixed, 2 of 153,600 did. A build that writes down what
+  each claim, shard and waiter does, with short leases and small random pauses,
+  then showed the other two. In that build, without the second and the third
+  fixed, 2 of 1,344 cases of 300 rounds left a Flow; with all three, none of
+  3,456 did.
 - A waiting claim asks every shard when its next Flow falls due (23 Dec). It
   used to ask only the shards it had not claimed from. A claim of one Flow asks
   one shard first; if that shard had none now, but one scheduled in a second,

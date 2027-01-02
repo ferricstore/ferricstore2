@@ -240,8 +240,9 @@ impl Waiters {
             let until_cancel = CANCEL_CHECK.saturating_sub(now.saturating_duration_since(checked));
             let until_tick =
                 SHARD_IDLE_TICK.saturating_sub(now.saturating_duration_since(last_shard_tick));
-            let timeout = board
-                .next_timer()
+            let next = (!board.has_untold()).then(|| board.next_timer());
+            let timeout = next
+                .unwrap_or(Some(now))
                 .map_or(until_cancel, |at| at.saturating_duration_since(now))
                 .min(until_cancel)
                 .min(until_tick);

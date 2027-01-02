@@ -86,6 +86,11 @@ pub(super) struct Slab {
 }
 
 impl Slab {
+    /// The number of the next waiter to park.
+    pub(super) fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
     pub(super) fn alloc(&mut self) -> (usize, u64) {
         let seq = self.next_seq;
         self.next_seq = seq.saturating_add(1);

@@ -84,6 +84,7 @@ mod suite {
                 count: 1,
                 lost: false,
             }),
+            before: 0,
         }
     }
 
@@ -238,8 +239,10 @@ mod suite {
         for (case, goes, blocking, cancelled) in cases {
             let next = node.listens()?;
             goes(node.ending(blocking, cancelled)?);
-            let wake = next.recv_timeout(PATIENCE).map_err(|_| case)?;
-            assert_eq!(wake, Wake::Arrived(arrival()), "{case}");
+            let Wake::Arrived(woken) = next.recv_timeout(PATIENCE).map_err(|_| case)? else {
+                return Err(format!("{case}: told of no Flow").into());
+            };
+            assert_eq!(woken.arrival, arrival().arrival, "{case}");
         }
         Ok(())
     }

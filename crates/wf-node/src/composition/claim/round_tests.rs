@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use wf_application::commands::queue::{ClaimedFlow, ServiceError};
 
-use super::round::{answer, soonest};
+use super::round::{ShardSet, answer, soonest, to_ask, told};
 use crate::supervision::shard::state::Peeked;
 
 fn claimed(id: &str, fence: u64) -> ClaimedFlow {
@@ -86,4 +86,34 @@ fn a_later_look_keeps_the_time_an_earlier_one_told_of() {
     assert_eq!(soonest(first, &peeked(None), now), at(20));
     assert_eq!(soonest(first, &peeked(Some(30)), now), at(20));
     assert_eq!(soonest(first, &peeked(Some(5)), now), at(5));
+}
+
+/// A Flow may fall due, or a lease end, after its shard gave a claim nothing and
+/// before the claim asks what it has. If the claim then loses the Flow of
+/// another shard to somebody else, this one is left for it.
+#[test]
+fn a_shard_that_gave_nothing_is_asked_again_once_it_has_a_flow() {
+    let has = |available| Peeked {
+        available,
+        ..Peeked::default()
+    };
+    // The first 64 shards are kept in other memory than those after.
+    for [one, two, three] in [[0, 1, 2], [63, 64, 65]] {
+        let (mut exhausted, mut timed) = (ShardSet::none_of(66), ShardSet::none_of(66));
+        let ask = |exhausted: &ShardSet, timed: &ShardSet| {
+            let holders = vec![(one, 1), (two, 1), (three, 1)];
+            to_ask(holders, (exhausted, timed), true)
+        };
+        // The first round asked one, which gave nothing.
+        exhausted.mark(one);
+        assert_eq!(ask(&exhausted, &timed), [one, two, three]);
+        let parts = [(one, 0, has(1)), (two, 0, has(1)), (three, 0, has(0))];
+        told(&parts, (&mut exhausted, &mut timed));
+        // The second asked two, whose Flow another claim took.
+        exhausted.mark(two);
+        assert_eq!(ask(&exhausted, &timed), [one]);
+        // The next look finds it taken too: there is no more to ask.
+        told(&[(one, 0, has(0))], (&mut exhausted, &mut timed));
+        assert_eq!(ask(&exhausted, &timed), Vec::<usize>::new());
+    }
 }

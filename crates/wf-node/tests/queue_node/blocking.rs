@@ -61,6 +61,23 @@ fn limit_running(node: &QueueNode, limit: i64) -> TestResult {
     Ok(())
 }
 
+fn flow_in(id: &str, partition: &str) -> NewFlow {
+    NewFlow {
+        partition: Some(partition.into()),
+        ..flow(id)
+    }
+}
+
+fn created(flow_type: Vec<u8>, flows: Vec<NewFlow>) -> CreateFlows {
+    CreateFlows {
+        flow_type,
+        state: b"queued".to_vec(),
+        run_at_ms: None,
+        priority: 0,
+        flows,
+    }
+}
+
 /// Parks `waiting` in order, creates a Flow in `a` and an urgent one in
 /// `urgent`, and returns what every claim took.
 fn taken_by(
@@ -410,6 +427,65 @@ fn a_waiting_claim_takes_over_a_job_lost_after_it_began_to_wait() -> TestResult 
     for (packed, governed) in [(false, false), (true, false), (false, true), (true, true)] {
         takes_over(packed, governed)?;
     }
+    Ok(())
+}
+
+/// The answer of `claim`, while the shard of partition `busy` has other work
+/// and so looks for lost jobs sooner than those that idle.
+fn answer_beside(
+    node: &QueueNode,
+    claim: &Receiver<(Claimed, Instant)>,
+    busy: &str,
+) -> TestResult<Vec<ClaimedFlow>> {
+    let until = Instant::now() + PATIENCE;
+    loop {
+        match claim.recv_timeout(Duration::from_millis(1)) {
+            Ok((jobs, _)) => return Ok(jobs?),
+            Err(_) if Instant::now() > until => return Err("a claim waits beside a job".into()),
+            Err(_) => {}
+        }
+        let (flow_type, flows) = (b"other".to_vec(), vec![flow_in("other", busy)]);
+        call(|reply| node.create(created(flow_type, flows), reply))??;
+    }
+}
+
+/// A worker is lost with a job on each shard, and as many wait to take over.
+/// Each shard tells of its job when it next looks. By then whoever another
+/// shard woke may have taken it, and has to leave its own to the next.
+#[test]
+fn as_many_waiting_claims_take_over_the_jobs_of_a_lost_worker() -> TestResult {
+    let directory = directory("block-lost-many")?;
+    let node = open(&directory, 4)?;
+    let partitions = ["0", "1", "2", "3"].map(|bucket| format!("__flow_auto__:{bucket}"));
+    for round in 0..10 {
+        let takeover = || ClaimFlows {
+            states: vec![b"running".to_vec()],
+            ..blocking(1, 20_000)
+        };
+        let waiting = partitions.each_ref().map(|_| start(&node, takeover()));
+        std::thread::sleep(Duration::from_millis(5));
+        let job = format!("job-{round}");
+        let jobs = partitions.iter().map(|partition| flow_in(&job, partition));
+        let jobs = created(b"jobs".to_vec(), jobs.collect());
+        call(|reply| node.create(jobs, reply))??;
+        let lost = ClaimFlows {
+            lease_ms: 5,
+            ..claim_request(partitions.len())
+        };
+        let lost = call(|reply| node.claim(lost, reply))??;
+        assert_eq!(lost.len(), partitions.len());
+        let mut over = Vec::new();
+        for claim in &waiting {
+            let jobs = answer_beside(&node, claim, "__flow_auto__:0")
+                .map_err(|error| format!("round {round}, after {over:?}: {error}"))?;
+            over.extend(jobs.into_iter().map(|job| job.partition));
+        }
+        over.sort_unstable();
+        let all: Vec<&[u8]> = partitions.iter().map(String::as_bytes).collect();
+        assert_eq!(over, all);
+    }
+    drop(node);
+    std::fs::remove_dir_all(directory)?;
     Ok(())
 }
 

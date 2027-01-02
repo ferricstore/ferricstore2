@@ -148,6 +148,7 @@ impl Board {
             WaiterAction::Expire => Wake::Expired,
             WaiterAction::WakeGuaranteed => Wake::Arrived(Woken {
                 arrival: Arc::clone(arrival),
+                before: self.slab.next_seq(),
             }),
             // Woken beside the waiter whose Flow it is, not in its place.
             WaiterAction::WakeConservative => Wake::Retry,
@@ -171,7 +172,18 @@ impl Board {
         }
     }
 
+    /// Wakes the waiters whose time came by `now`, also those who are told only
+    /// now of a Flow that fell due.
     pub(in super::super) fn fire_into(&mut self, now: Instant, wakes: &mut Vec<PendingWake>) {
+        let mut visits = Self::visits();
+        self.fire_timers(now, wakes);
+        while visits > 0 && self.has_untold() {
+            self.tell_untold(&mut visits);
+            self.fire_timers(now, wakes);
+        }
+    }
+
+    fn fire_timers(&mut self, now: Instant, wakes: &mut Vec<PendingWake>) {
         while let Some(&(at, id)) = self.timers.first() {
             if at > now {
                 break;

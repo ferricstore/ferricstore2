@@ -41,10 +41,19 @@ impl ShardSet {
     }
 
     pub(super) fn mark(&mut self, index: usize) {
+        self.set(index, true);
+    }
+
+    /// Has `index` be one of them, or not.
+    fn set(&mut self, index: usize, held: bool) {
         if let Some(bit) = 1_u64.checked_shl(u32::try_from(index).unwrap_or(u32::MAX)) {
-            self.low |= bit;
+            self.low = if held {
+                self.low | bit
+            } else {
+                self.low & !bit
+            };
         } else if let Some(slot) = self.high.get_mut(index.saturating_sub(64)) {
-            *slot = true;
+            *slot = held;
         }
     }
 
@@ -74,6 +83,16 @@ pub(super) fn to_ask(
         .map(|(index, _)| index)
         .filter(asked)
         .collect()
+}
+
+/// Notes what the shards that peeked told a claim, for [`to_ask`]. One with
+/// nothing now is exhausted. One with some is not, also if it gave nothing
+/// before: a Flow fell due since, and the claim may yet lose that of another.
+pub(super) fn told(parts: &[Part<Peeked>], (exhausted, timed): (&mut ShardSet, &mut ShardSet)) {
+    for (index, _, peeked) in parts {
+        timed.mark(*index);
+        exhausted.set(*index, peeked.available == 0);
+    }
 }
 
 /// A shard index, the share it was asked for, and its answer.

@@ -44,7 +44,7 @@ impl Fixture {
         let log = Arc::clone(&self.log);
         entry.resume = Box::new(move |wake| {
             if let Ok(mut log) = log.lock() {
-                log.push((id, wake));
+                log.push((id, unseen(wake)));
             }
         });
         change(&mut entry);
@@ -64,6 +64,10 @@ impl Fixture {
         take_log(&self.log)
     }
 
+    pub(super) fn has_untold(&self) -> bool {
+        self.board.has_untold()
+    }
+
     pub(super) fn fire(&mut self, seconds: u64) -> Result<Vec<(usize, Wake)>, String> {
         self.board.fire(self.at(seconds));
         take_log(&self.log)
@@ -74,9 +78,22 @@ fn in_partition(name: &str) -> Arrival {
     arrival(TYPE, ArrivalPartition::from_bytes(name.as_bytes()), 1)
 }
 
+/// The arrival of a Flow of partition `name`, which no claim saw yet.
 pub(super) fn told(name: &str) -> Woken {
     Woken {
         arrival: Arc::new(in_partition(name)),
+        before: u64::MAX,
+    }
+}
+
+/// `wake` as [`told`] says it: who parked since is another test's.
+fn unseen(wake: Wake) -> Wake {
+    match wake {
+        Wake::Arrived(woken) => Wake::Arrived(Woken {
+            before: u64::MAX,
+            ..woken
+        }),
+        other => other,
     }
 }
 
@@ -210,6 +227,7 @@ fn a_lost_flow_wakes_one_claim_that_takes_it_over() -> Result<(), String> {
     };
     let told = Woken {
         arrival: Arc::new(lost.clone()),
+        before: u64::MAX,
     };
     for id in 2..5 {
         fixture
@@ -220,10 +238,16 @@ fn a_lost_flow_wakes_one_claim_that_takes_it_over() -> Result<(), String> {
     }
     fixture.board.arrived(&[lost], fixture.t0);
     assert_eq!(take_log(&fixture.log)?, []);
-    // It is taken like any other.
+    // Its shard may not have told of a lost Flow taken, so whoever takes one
+    // wakes the next, also for one just like this. For one that was due,
+    // somebody else was woken.
     let taken: (&[u8], &[u8], u8) = (b"a", b"running", 0);
     let other: (&[u8], &[u8], u8) = (b"b", b"running", 0);
-    assert!(!told.left_by([taken], || true));
+    let due: (&[u8], &[u8], u8) = (b"a", b"queued", 0);
+    for mixed in [false, true] {
+        assert!(told.left_by([taken], || mixed));
+        assert_eq!(told.left_by([taken, due], || mixed), mixed);
+    }
     assert!(told.left_by([other], || false));
     Ok(())
 }

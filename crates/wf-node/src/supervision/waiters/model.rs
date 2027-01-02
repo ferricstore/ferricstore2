@@ -264,10 +264,24 @@ impl Parked {
         }
     }
 
-    /// Whether it may take a Flow of `arrival`.
-    pub(super) fn may_take(&self, arrival: &Arrival) -> bool {
-        self.matches_queue(arrival)
-            && self.partition_match(&arrival.partition) != PartitionMatch::None
+    /// Whether it may take a Flow of `arrival`, or only might: nobody tells it
+    /// which automatic partition the Flow is in, or what a client's own clock
+    /// says.
+    pub(super) fn may_take(&self, arrival: &Arrival) -> PartitionMatch {
+        if !self.matches_queue(arrival) {
+            return PartitionMatch::None;
+        }
+        let exact = !self.custom_clock
+            && (arrival.lost || (!self.running_only && arrival.state.as_slice() != b"running"));
+        match self.partition_match(&arrival.partition) {
+            PartitionMatch::Guaranteed if !exact => PartitionMatch::Conservative,
+            matched => matched,
+        }
+    }
+
+    /// Whether it looks again by `at` if nothing wakes it.
+    pub(super) fn looks_by(&self, at: Instant) -> bool {
+        self.due.is_some_and(|due| due <= at)
     }
 
     pub(super) fn compatible_due(&self, other: &Self) -> bool {
@@ -293,27 +307,12 @@ impl Parked {
         if self.deadline.is_some_and(|deadline| deadline <= now) {
             return WaiterAction::Expire;
         }
-        if !self.matches_queue(arrival) {
-            return WaiterAction::Skip;
-        }
-        let exact = !self.custom_clock
-            && (arrival.lost || (!self.running_only && arrival.state.as_slice() != b"running"));
-        match self.partition_match(&arrival.partition) {
-            PartitionMatch::None => WaiterAction::Skip,
-            PartitionMatch::Guaranteed if exact => {
-                if remaining > 0 {
-                    WaiterAction::WakeGuaranteed
-                } else {
-                    WaiterAction::Skip
-                }
+        match self.may_take(arrival) {
+            PartitionMatch::Guaranteed if remaining > 0 => WaiterAction::WakeGuaranteed,
+            PartitionMatch::Conservative if remaining > 0 || self.custom_clock => {
+                WaiterAction::WakeConservative
             }
-            PartitionMatch::Guaranteed | PartitionMatch::Conservative => {
-                if remaining > 0 || self.custom_clock {
-                    WaiterAction::WakeConservative
-                } else {
-                    WaiterAction::Skip
-                }
-            }
+            _ => WaiterAction::Skip,
         }
     }
 }

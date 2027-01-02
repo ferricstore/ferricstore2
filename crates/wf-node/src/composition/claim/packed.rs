@@ -23,7 +23,7 @@ use crate::supervision::waiters::{Parked, Wake, Woken};
 
 use super::super::router::{Router, WakeMask, first_round_shares};
 use super::round::{
-    Gather, ShardSet, answer, arrive, claimable, gather, next_shares, soonest, to_ask,
+    Gather, ShardSet, answer, arrive, claimable, gather, next_shares, soonest, to_ask, told,
 };
 use super::{Blocking, MAX_ROUNDS, packed_named, pass_on, start_windows};
 
@@ -255,12 +255,7 @@ fn peek(router: &Router, run: Box<PackedRun>, wakes: Option<&mut WakeMask>) {
 
 fn peeked_round(mut run: Box<PackedRun>, parts: &[(usize, usize, Peeked)]) {
     run.due = soonest(run.due, parts, Instant::now());
-    for (index, _, peeked) in parts {
-        run.timed.mark(*index);
-        if peeked.available == 0 {
-            run.exhausted.mark(*index);
-        }
-    }
+    told(parts, (&mut run.exhausted, &mut run.timed));
     let counts = claimable(&run.request, parts);
     let Some(router) = run.router.upgrade() else {
         return fail(*run, ServiceError::Unavailable);

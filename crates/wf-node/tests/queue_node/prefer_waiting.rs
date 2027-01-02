@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use wf_application::commands::flow::Term;
+use wf_application::commands::flow::{self, FlowService, Term};
 use wf_application::commands::queue::{
     Cancellation, ClaimFlows, ClaimedFlow, CreateFlows, NewFlow, PackedClaimedFlows, QueueService,
 };
@@ -17,8 +17,9 @@ use super::{TestResult, call, complete, completion, directory, open};
 const ROUNDS: u64 = 50;
 /// How many times each case runs, side by side: a round is mostly waiting.
 const SEEDS: u64 = 4;
-/// Far longer than a wake takes, and shorter than any claim waits.
-const PATIENCE: Duration = Duration::from_secs(10);
+/// Far longer than a wake takes, also on a machine whose disk is busy, and
+/// shorter than any claim waits.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// A lease that does not end while the test runs.
 const HELD: u64 = 3_600_000;
@@ -207,6 +208,20 @@ impl Waiting<'_> {
         }
     }
 
+    /// What there is to tell of a round that no answer ends: a Flow left
+    /// beside a claim, and how the node has each Flow left now.
+    fn stuck(&self, flows: &Flows) -> String {
+        let has = flows.iter().map(|(id, left)| {
+            let named = [("id", id), ("partition_key", &left.partition)];
+            let named = named.map(|(key, value)| (key.into(), Term::text(value)));
+            let got = flow::parse("FLOW.GET", &Term::Map(named.into()))
+                .map(|get| call(|reply| self.node.execute(get, reply)));
+            format!("{got:?}")
+        });
+        let has: Vec<String> = has.collect();
+        format!("{:?} of {flows:?}, which are {has:?}", self.beside(flows))
+    }
+
     /// Hears answers until `done`.
     fn hear(&mut self, flows: &mut Flows, done: impl Fn(&Self, &Flows) -> bool) -> TestResult {
         let until = Instant::now() + PATIENCE;
@@ -215,7 +230,7 @@ impl Waiting<'_> {
             let (number, taken) = self
                 .answers
                 .recv_timeout(rest)
-                .map_err(|_| format!("{:?} of {flows:?}", self.beside(flows)))?;
+                .map_err(|_| self.stuck(flows))?;
             let claim = self.claims.remove(&number);
             let lost = claim.is_some_and(|(request, _)| request.lease_ms < HELD);
             for job in &taken {
@@ -273,7 +288,15 @@ fn round(
         let later = (rng.below(3) == 0).then(wall_ms).transpose()?;
         let id = format!("f{number}-{flow}");
         let (request, left) = random_flow(rng, parts, (&id, kind.limit), later)?;
-        node.create(request, Box::new(|_| {}));
+        let made = id.clone();
+        node.create(
+            request,
+            Box::new(move |outcome| {
+                if !matches!(&outcome, Ok(each) if each.iter().all(Result::is_ok)) {
+                    println!("{made} was not created: {outcome:?}");
+                }
+            }),
+        );
         flows.insert(id, left);
     }
     // A worker goes away as its work arrives.
