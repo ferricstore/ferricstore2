@@ -140,6 +140,12 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# A password check is 100,000 rounds: over a second when not optimized, and
+# the tests sign in again and again (ADR-070).
+[profile.dev.package.ring]
+opt-level = 3
+debug = false
+
 [profile.release]
 overflow-checks = true
 lto = "fat"
