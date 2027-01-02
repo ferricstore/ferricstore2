@@ -126,6 +126,7 @@ fn attempt(plan: &Plan, root: &Path) -> TestResult<String> {
 /// The run's faults, its last reads and what the checker says of both.
 fn checked(plan: &Plan, root: &Path, group: &mut Group) -> TestResult<String> {
     group.await_leader(LEADER).ok_or("no member led")?;
+    faults::all_vote(group, LEADER)?;
     if plan.past_limit() {
         no_releases(group)?;
     }

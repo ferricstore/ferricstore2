@@ -346,6 +346,25 @@ fn strike(
     Ok(())
 }
 
+/// Waits up to `limit` until every member answers a read, and so votes, for the
+/// reason [`caught_up`] gives. The group leads as soon as two of its members
+/// have found it new. The third, slow to ask the others, is as faulty as a
+/// wiped one until it did: a wipe of another one then left no leader for good.
+pub(crate) fn all_vote(group: &Group, limit: Duration) -> TestResult {
+    let deadline = Instant::now().checked_add(limit).ok_or("no deadline")?;
+    for (index, port) in group.http_ports().into_iter().enumerate() {
+        while commands::read(port, PROBE).outcome.done().is_none() {
+            if Instant::now() > deadline {
+                let id = index.saturating_add(1);
+                return Err(format!("m{id} answered no read within {limit:?} of its start").into());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    thread::sleep(Duration::from_millis(300));
+    Ok(())
+}
+
 /// Waits until the wiped `member` answers a read. A read on any member waits
 /// until the member applied what the leader had committed when the read
 /// came (ADR-018), so the member then applied a commit point the leader set
