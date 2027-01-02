@@ -14,6 +14,8 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use tracing::Dispatch;
+use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::layer::SubscriberExt;
 
 /// The variable naming the directory a test process records its events to.
 pub const VARIABLE: &str = "WF_TEST_EVENTS";
@@ -172,10 +174,11 @@ pub fn record_in(directory: &Path) -> io::Result<Option<PathBuf>> {
 /// `tracing` decides once for each line of code who wants its events. With one
 /// listener in the process it asks only the thread that comes by first, and
 /// when that is another test's, which listens to nothing, the line is off for
-/// everybody. With two it asks every listener, so a second one stays.
+/// everybody. With two it asks every listener, so a second one stays, which
+/// wants nothing itself.
 pub fn heard<T>(subscriber: impl Into<Dispatch>, run: impl FnOnce() -> T) -> T {
     static SECOND: LazyLock<Dispatch> =
-        LazyLock::new(|| Dispatch::new(tracing_subscriber::registry()));
+        LazyLock::new(|| Dispatch::new(tracing_subscriber::registry().with(LevelFilter::OFF)));
     LazyLock::force(&SECOND);
     tracing::dispatcher::with_default(&subscriber.into(), run)
 }

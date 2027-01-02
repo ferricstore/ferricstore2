@@ -287,5 +287,14 @@ fn a_line_that_another_thread_says_first_is_heard() -> TestResult {
     let lines = lines.0.lock().map_err(|_| "poisoned")?.clone();
     let lines = String::from_utf8(lines)?;
     assert_eq!(lines.lines().count(), 1, "{lines}");
+    // A thread that listens to nothing still puts no event together.
+    let mut put_together = false;
+    tracing::error!(
+        seen = {
+            put_together = true;
+            1
+        }
+    );
+    assert!(!put_together);
     Ok(())
 }
