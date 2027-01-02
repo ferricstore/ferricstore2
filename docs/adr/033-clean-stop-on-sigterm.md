@@ -49,6 +49,9 @@ pending, and send new work on a new connection.
   5. exits with status 0.
 
   Each connection still answers what its client sends after `GOAWAY`.
+  It watches for them before it listens (2 Jan 2027). It did so only after its
+  `READY` line, so one stopped as soon as it said that was ended by the signal,
+  with its clients told nothing. Found as the test of this stop on a busy runner.
 - **The wait ends when the last client goes, not when the grace ends.**
   Elixir sleeps the whole grace once any connection is open. Here each
   connection holds a slot of the listener's connection limit until it

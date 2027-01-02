@@ -131,6 +131,10 @@ async fn serve(
     (node, started): (Arc<QueueNode>, SystemTime),
     tls: Certificates,
 ) -> Result<(), String> {
+    // Before any client can come, and before whoever started it hears that it is
+    // ready: a signal ends the process at once until then.
+    let requests = Arc::new(lifeline::Requests::default());
+    lifeline::watch_signals(&requests)?;
     let (listener, port) = bind(&options.bind_host, options.port).await?;
     // Not ready once the node stops, so a balancer sends it nothing new.
     let serving = Arc::new(AtomicBool::new(true));
@@ -185,11 +189,9 @@ async fn serve(
     sources.serves(server.gauge());
     let forming = Arc::clone(&node);
     let forming_task = tokio::spawn(async move { forming.raise_new_group().await });
-    let requests = Arc::new(lifeline::Requests::default());
     if options.stop_with_stdin {
         lifeline::watch_stdin(&requests);
     }
-    lifeline::watch_signals(&requests)?;
     let itself = || {
         if node.poisoned() {
             let reason = node.lost();

@@ -36,6 +36,7 @@ mod logins;
 mod memory;
 mod metrics;
 mod open_files;
+mod told;
 mod upgrade;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
