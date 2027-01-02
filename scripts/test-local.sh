@@ -9,7 +9,8 @@
 # in memory: on a Mac a forced write takes milliseconds, and some tests make
 # thousands. So it says nothing about a real disk, and it is not the gate: CI
 # runs the same tests on real ones. Nothing of it is left on the real disk.
-# WF_TEST_MEMORY_GIB sets the size of the disk (4).
+# WF_TEST_MEMORY_GIB sets the size of the disk on a Mac (4); on Linux it is
+# /dev/shm.
 set -euo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"

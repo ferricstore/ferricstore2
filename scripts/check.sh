@@ -4,8 +4,8 @@
 #   bash scripts/check.sh                 # all of them, one after the other
 #   bash scripts/check.sh node crates     # only these parts
 #
-# CI runs the parts side by side on both hosts; the tests in tests/lint hold
-# that it runs each of them. What a change needs is all of them.
+# CI runs the parts beside each other on both hosts; the tests in tests/lint
+# hold that it runs each of them. What a change needs is all of them.
 #
 #   lint        formatting, Clippy, rustdoc, the scripts' own tests, the
 #               console's scripts, Verus and the audit of the dependencies
@@ -33,10 +33,13 @@ readonly verus_dir="$repo_root/.tools/verus"
 readonly all_parts='lint simulation node crates release'
 
 for part in "$@"; do
-    if [[ -z "$part" || " $all_parts " != *" $part "* ]]; then
-        printf 'Usage: bash scripts/check.sh [PART...]\nParts: %s (none named: all of them)\n' "$all_parts" >&2
-        exit 2
-    fi
+    case "$part" in
+        lint | simulation | node | crates | release) ;;
+        *)
+            printf 'Usage: bash scripts/check.sh [PART...]\nParts: %s (none named: all of them)\n' "$all_parts" >&2
+            exit 2
+            ;;
+    esac
 done
 
 need_lint_tools() {

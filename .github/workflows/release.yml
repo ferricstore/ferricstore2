@@ -48,16 +48,18 @@ jobs:
           persist-credentials: false
       - name: The checks passed for this commit
         # ADR-070: a tag starts no checks of its own. The run may be any
-        # branch's, as long as it was of this very commit. A tag built again
-        # by hand may be older than the runs GitHub keeps.
+        # branch's, as long as it was of this very commit: a pull request's is
+        # of its merge with main. A tag built again by hand may be older than
+        # the runs GitHub keeps.
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           commit=$(git rev-parse HEAD)
           passed=$(gh run list -R "$GITHUB_REPOSITORY" --workflow check.yml \
-            --commit "$commit" --status success --json databaseId --jq length)
-          if [[ "$passed" == 0 ]]; then
+            --commit "$commit" --status success --json event \
+            --jq 'map(select(.event != "pull_request")) | length')
+          if [[ ! "$passed" =~ ^[1-9][0-9]*$ ]]; then
             echo "::error::no finished run of check.yml passed for $commit; push it to a branch, wait for its checks, then run this job again"
             exit 1
           fi

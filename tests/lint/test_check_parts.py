@@ -3,6 +3,7 @@
 CI runs the parts side by side, so a part its workflow forgot would be a
 check that silently never runs."""
 
+import os
 from pathlib import Path
 import re
 import shutil
@@ -53,10 +54,45 @@ class CheckParts(unittest.TestCase):
         )
 
     def test_a_part_that_does_not_exist_is_refused(self):
-        for asked in (["lnt"], ["lint", "tests"], [""]):
+        for asked in (["lnt"], ["lint", "tests"], [""], ["lint simulation"], ["*"]):
             answer = run(CHECK, *asked)
             self.assertEqual(answer.returncode, 2, asked)
             self.assertIn("Usage: bash scripts/check.sh", answer.stderr)
+
+
+class Release(unittest.TestCase):
+    """release.yml publishes only a commit that check.yml passed."""
+
+    def step(self, runs):
+        workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text()
+        step = workflow.split("      - name: The checks passed for this commit\n")[1]
+        script = step.split("        run: |\n")[1].split("\n      - name: ")[0]
+        with tempfile.TemporaryDirectory() as directory:
+            gh = Path(directory) / "gh"
+            # As gh does: the runs of that commit which passed, through jq.
+            gh.write_text(
+                '#!/usr/bin/env bash\n[[ "$*" == *"--status success"* && "$*" == *"--commit "* ]] || exit 9\n'
+                '[[ -n "$RUNS" ]] || exit 0\nexec jq "${!#}" <<<"$RUNS"\n'
+            )
+            gh.chmod(0o755)
+            return subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", script],
+                capture_output=True,
+                text=True,
+                check=False,
+                cwd=ROOT,
+                env={**os.environ, "PATH": f"{directory}:{os.environ['PATH']}", "RUNS": runs, "GITHUB_REPOSITORY": "a/b"},
+            )
+
+    @unittest.skipIf(shutil.which("jq") is None, "jq is not here")
+    def test_a_run_of_the_commit_itself_must_have_passed(self):
+        self.assertEqual(self.step('[{"event": "push"}]').returncode, 0)
+        self.assertEqual(self.step('[{"event": "pull_request"}, {"event": "workflow_dispatch"}]').returncode, 0)
+        # A pull request's run is of its merge with main, and not of the commit.
+        for runs in ("[]", '[{"event": "pull_request"}]', ""):
+            answer = self.step(runs)
+            self.assertEqual(answer.returncode, 1, runs)
+            self.assertIn("::error::no finished run of check.yml passed", answer.stdout)
 
 
 class SeedShares(unittest.TestCase):
@@ -96,6 +132,12 @@ class SeedShares(unittest.TestCase):
     def test_a_share_that_does_not_exist_is_refused(self):
         for share in ("0/4", "5/4", "1/0", "1", "a/b", "01/4"):
             self.assertEqual(self.seeds("1..9", share).returncode, 2, share)
+
+    def test_a_range_without_a_seed_is_refused(self):
+        for seeds in ("2000..1000", "1000..1000", "0100..99"):
+            for share in ("1/1", "1/4", "4/4"):
+                answer = self.seeds(seeds, share)
+                self.assertEqual((answer.returncode, answer.stdout), (2, ""), (seeds, share))
 
 
 if __name__ == "__main__":

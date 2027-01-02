@@ -23,22 +23,26 @@ if [[ ! "$seeds" =~ ^[0-9]{1,15}(\.\.[0-9]{1,15})?$ ||
     echo "usage: bash scripts/simulate-seeds.sh FIRST..END | SEED [SHARE/OF]" >&2
     exit 2
 fi
-if [[ "$share" != 1/1 ]]; then
-    first=$(( 10#${seeds%..*} ))
-    if [[ "$seeds" == *..* ]]; then
-        end=$(( 10#${seeds#*..} ))
-        low=$(( first + (end - first) * (${share%/*} - 1) / ${share#*/} ))
-        high=$(( first + (end - first) * ${share%/*} / ${share#*/} ))
-        seeds="$low..$high"
-    elif (( ${share%/*} == 1 )); then
-        low=$first high=$(( first + 1 ))
-    else
-        low=$first high=$first
-    fi
-    if (( low >= high )); then
-        echo "no seed is left for share $share"
-        exit 0
-    fi
+first=$(( 10#${seeds%..*} ))
+end=$(( first + 1 ))
+if [[ "$seeds" == *..* ]]; then
+    end=$(( 10#${seeds#*..} ))
+fi
+if (( first >= end )); then
+    echo "no seed is in $seeds: the second number is the one after the last" >&2
+    exit 2
+fi
+if [[ "$share" != 1/1 && "$seeds" == *..* ]]; then
+    low=$(( first + (end - first) * (${share%/*} - 1) / ${share#*/} ))
+    high=$(( first + (end - first) * ${share%/*} / ${share#*/} ))
+    seeds="$low..$high"
+    (( low < high )) || seeds=''
+elif (( ${share%/*} > 1 )); then
+    seeds=''
+fi
+if [[ -z "$seeds" ]]; then
+    echo "no seed is left for share $share"
+    exit 0
 fi
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"

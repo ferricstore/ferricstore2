@@ -1,9 +1,9 @@
 name: Infrastructure checks
 
-# ADR-070: the parts of scripts/check.sh run side by side, each on a runner
-# of its own, on both hosts. tests/lint/test_check_parts.py holds that none
-# is left out. A tag starts nothing here: release.yml builds only a commit
-# these checks passed.
+# ADR-070: the parts of scripts/check.sh run side by side on both hosts, the
+# two short ones on one runner and each other on its own.
+# tests/lint/test_check_parts.py holds that none is left out. A tag starts
+# nothing here: release.yml builds only a commit these checks passed.
 on:
   push:
     branches: ['**']
