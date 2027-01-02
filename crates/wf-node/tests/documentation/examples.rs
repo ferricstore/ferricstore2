@@ -3,6 +3,8 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde_json::Value;
+
 use super::node::Node;
 use super::transcript::{Renamed, Step, steps};
 use super::{TestResult, name, pages};
@@ -10,9 +12,20 @@ use super::{TestResult, name, pages};
 /// How long what a page waits for may take on a busy machine.
 const PATIENCE: Duration = Duration::from_secs(30);
 
+/// Whether `command`, which the node answered with `got`, can be asked again as
+/// if it never was: it only reads, or the node did nothing for it. One that did
+/// something else than the page shows is wrong at once.
+fn changed_nothing(command: &Value, got: &Value) -> bool {
+    let name = command.get(0).and_then(Value::as_str);
+    matches!(name, Some("FLOW.GET" | "FLOW.ARCHIVE.GET"))
+        || got.as_array().is_some_and(Vec::is_empty)
+        || got.get("error").is_some()
+}
+
 /// Runs a page's examples in their order: how many commands there were, and
 /// what was wrong. What a page waits for may come later than it says, so the
-/// command after a wait is asked again until it answers what the page shows.
+/// command after a wait is asked again while it changes nothing and its answer
+/// is not the one the page shows.
 fn run(page: &str) -> TestResult<(usize, Vec<String>)> {
     let node = Node::start()?;
     let mut renamed = Renamed::default();
@@ -29,7 +42,8 @@ fn run(page: &str) -> TestResult<(usize, Vec<String>)> {
             Step::Ask { command, answer } => (command, answer),
         };
         commands = commands.saturating_add(1);
-        let until = Instant::now() + if patient { PATIENCE } else { Duration::ZERO };
+        let waits = patient && answer.is_some();
+        let until = Instant::now() + if waits { PATIENCE } else { Duration::ZERO };
         patient = false;
         let asked = renamed.apply(&command);
         loop {
@@ -41,7 +55,7 @@ fn run(page: &str) -> TestResult<(usize, Vec<String>)> {
             let Err(difference) = found else {
                 break;
             };
-            if Instant::now() >= until {
+            if Instant::now() >= until || !changed_nothing(&command, &got) {
                 wrong.push(format!("> {command}\n  {difference}\n  the node: {got}"));
                 break;
             }

@@ -53,12 +53,13 @@ fn guarded(tag: &str) -> TestResult<(std::path::PathBuf, Members)> {
     )?;
     assert_eq!(set["status"], "ok", "{set}");
     // One that had nothing of the group yet would not vote after a restart
-    // until all the others answer it (ADR-042).
-    let user = Login {
+    // until all the others answer it (ADR-042). One that does not know of the
+    // password yet lets in whoever says any.
+    let nobody = Login {
         name: "default".to_owned(),
-        password: "s3cret".to_owned(),
+        password: "wrong".to_owned(),
     };
-    everywhere(&ports, &user, 200)?;
+    everywhere(&ports, &nobody, 401)?;
     Ok((root, group))
 }
 

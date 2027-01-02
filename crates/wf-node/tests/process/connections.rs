@@ -18,7 +18,7 @@
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Lines, Write};
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{TestResult, data_dir, served, serving, with_descriptors, with_port};
 
@@ -32,6 +32,9 @@ const DESCRIPTORS: &str = "8192";
 /// allocator takes from the system falls; before ADR-039 it cost about
 /// 10,000.
 const MOST_BYTES_EACH: u64 = 4_500;
+/// What an idle node's memory moves by on its own, in KiB: 90 bytes for each
+/// connection of a round.
+const SETTLED_KIB: u64 = 128;
 /// Set for the client half: the port to open the connections on.
 const HELD_PORT: &str = "WF_TEST_HELD_PORT";
 /// This test's name, which the client half is started by.
@@ -54,19 +57,25 @@ fn resident_kib(id: u32) -> TestResult<u64> {
     Ok(String::from_utf8(output.stdout)?.trim().parse()?)
 }
 
-/// What the node holds once it gives nothing more back: on a busy machine
+/// What the node holds once it held as much for two seconds: on a busy machine
 /// its connections go idle later, and its allocator returns later what they
 /// gave back.
 fn settled_kib(id: u32) -> TestResult<u64> {
-    let mut least = resident_kib(id)?;
-    let mut same = 0;
-    while same < 4 {
+    let until = Instant::now() + Duration::from_secs(60);
+    let (mut held, mut same) = (resident_kib(id)?, 0);
+    while same < 8 {
+        if Instant::now() > until {
+            return Err(format!("the node's memory does not settle: {held} KiB").into());
+        }
         std::thread::sleep(Duration::from_millis(250));
         let now = resident_kib(id)?;
-        same = if now < least { 0 } else { same + 1 };
-        least = least.min(now);
+        if now.abs_diff(held) <= SETTLED_KIB {
+            same += 1;
+        } else {
+            (held, same) = (now, 0);
+        }
     }
-    Ok(least)
+    resident_kib(id)
 }
 
 /// The client half: opens a round of connections, says how many it holds,

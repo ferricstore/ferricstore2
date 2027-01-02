@@ -122,7 +122,9 @@ fn text(out: &mut Vec<u8>, value: &str) -> TestResult {
 impl Native {
     pub(super) fn connect(port: u16) -> TestResult<Self> {
         let stream = TcpStream::connect(("127.0.0.1", port))?;
-        stream.set_read_timeout(Some(Duration::from_secs(20)))?;
+        // Once, here: a Mac refuses it on a connection the node closed. The
+        // longest of [`LASTS`] may be ahead.
+        stream.set_read_timeout(Some(Duration::from_secs(60)))?;
         Ok(Self { stream, sent: 0 })
     }
 
@@ -192,11 +194,9 @@ impl Native {
     }
 
     /// Waits until the node closes the connection, reading what it still
-    /// answers; how long that took. The longest of [`LASTS`] may be ahead.
+    /// answers; how long that took.
     pub(super) fn closed(&mut self) -> TestResult<Duration> {
         let waiting = Instant::now();
-        self.stream
-            .set_read_timeout(Some(Duration::from_secs(60)))?;
         while self.answer()?.is_some() {}
         Ok(waiting.elapsed())
     }

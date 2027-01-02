@@ -48,15 +48,17 @@ fn the_end_of_one_worker_costs_nothing_for_the_others() -> TestResult {
 /// A list of one worker does not look through what all of them named.
 #[test]
 fn a_short_list_costs_nothing_for_what_it_leaves_out() -> TestResult {
-    let mut listed = settled();
-    for worker in 0..256 {
-        let own: Vec<_> = (0..1_024)
-            .map(|index| format!("p{worker}-{index}").into_bytes())
-            .collect();
-        listed.beat(&beat(&format!("w{worker:03}"), 60_000, &own), at(LATER))?;
-    }
-    assert_eq!(listed.kept(), (256, MAX_NAMED));
+    // Each try has a list of its own, so that none is quick for what the one
+    // before did.
     is_quick(|| {
+        let mut listed = settled();
+        for worker in 0..256 {
+            let own: Vec<_> = (0..1_024)
+                .map(|index| format!("p{worker}-{index}").into_bytes())
+                .collect();
+            listed.beat(&beat(&format!("w{worker:03}"), 60_000, &own), at(LATER))?;
+        }
+        assert_eq!(listed.kept(), (256, MAX_NAMED));
         let started = Instant::now();
         for _ in 0..1_000 {
             let (_, first) = listed.list(&list(1), at(LATER));

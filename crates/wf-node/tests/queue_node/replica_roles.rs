@@ -13,7 +13,7 @@ use wf_application::commands::queue::{
 };
 use wf_node::composition::QueueNode;
 
-use super::replica::{MEMBERS, open_as, peers, serving};
+use super::replica::{MEMBERS, open_as, peers, serving, serving_unread};
 use super::replica_reads::{create, state};
 use super::{TestResult, call, directory, flow as new_flow};
 
@@ -96,7 +96,7 @@ fn a_replica_reads_again_once_its_leader_restarted() -> TestResult {
     assert_eq!(state(replica, "kept")?, Ok(Term::text("ready")));
     drop(nodes.remove(&1));
     nodes.insert(1, open_as(&path, 1, &peers, true)?);
-    assert_eq!(serving(&nodes, "probe-again")?, 1);
+    assert_eq!(serving_unread(&nodes, "probe-again")?, 1);
     let replica = nodes.get(&2).ok_or("no replica")?;
     assert_eq!(state(replica, "kept")?, Ok(Term::text("ready")));
     Ok(())

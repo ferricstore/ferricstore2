@@ -127,6 +127,12 @@ pub(super) fn serving(nodes: &BTreeMap<u64, QueueNode>, probe: &str) -> TestResu
     Ok(led)
 }
 
+/// [`serving`], and no read of the other members: what the test asks of them
+/// next is the first they hear from it.
+pub(super) fn serving_unread(nodes: &BTreeMap<u64, QueueNode>, probe: &str) -> TestResult<u64> {
+    served(nodes, probe, Instant::now() + Duration::from_secs(20))
+}
+
 /// The member that takes a create of `probe`, which is refused as not led
 /// everywhere else.
 fn served(nodes: &BTreeMap<u64, QueueNode>, probe: &str, until: Instant) -> TestResult<u64> {
