@@ -206,13 +206,13 @@ impl<T: Transport> Member<T> {
             bridge.supplied(&supplies),
         )
         .await?;
-        let leader_term = bridge.leader_term();
+        let leading = bridge.leading();
         let (proposer, proposing) = proposer::start(
             raft.clone(),
             id,
             bridge.epoch(),
             bridge.handed(),
-            Arc::clone(&leader_term),
+            leading.term(),
         );
         let _set = proposer_slot.map(|slot| slot.set(proposer.clone()));
         // Set after `proposer_slot` is populated and before any promotion runs.
@@ -264,12 +264,7 @@ impl<T: Transport> Member<T> {
             runtime.spawn(proposing),
             runtime.spawn(reading),
             runtime.spawn(passes),
-            runtime.spawn(watch::watch(
-                raft.server_metrics(),
-                id,
-                machine,
-                leader_term,
-            )),
+            runtime.spawn(watch::watch(raft.server_metrics(), id, leading)),
         ];
         Ok((
             Self {

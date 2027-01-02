@@ -44,6 +44,8 @@ use super::snapshot::{self, Capture, Current, Stored};
 use super::supplies::Supplies;
 use super::{Config, Proposal};
 
+pub(super) use leading::Leading;
+
 /// A snapshot as `OpenRaft` hands it around.
 pub(super) type Taken = SnapshotOf<Config, Stored>;
 
@@ -94,9 +96,9 @@ pub(crate) struct Bridge {
     /// This start's own entries applied: the rounds its machine took as
     /// decided whose entries the applied position reached.
     own_applied: Arc<AtomicU64>,
-    /// The term in which the machine is currently promoted as leader (`0` when
-    /// following or demoted), shared with the proposer and watcher.
-    leader_term: Arc<AtomicU64>,
+    /// The term in which the machine is promoted, shared with the proposer and
+    /// the watcher.
+    leading: Leading,
     /// What says whether the disk has room for a snapshot (ADR-060).
     supplies: Arc<Supplies>,
 }
@@ -121,6 +123,7 @@ impl Bridge {
         store: Arc<dyn SnapshotStore>,
     ) -> Self {
         Self {
+            leading: Leading::of(Arc::clone(&machine)),
             machine,
             id,
             epoch,
@@ -131,7 +134,6 @@ impl Bridge {
             metrics: Arc::new(SetOnce::new()),
             handed: Arc::default(),
             own_applied: Arc::default(),
-            leader_term: Arc::default(),
             supplies: Arc::default(),
         }
     }
@@ -147,10 +149,9 @@ impl Bridge {
         Arc::clone(&self.handed)
     }
 
-    /// The term in which the machine is currently promoted as leader (`0` when
-    /// not leading), shared with the proposer and watcher.
-    pub(super) fn leader_term(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.leader_term)
+    /// The machine with the term in which it is promoted.
+    pub(super) fn leading(&self) -> Leading {
+        self.leading.clone()
     }
 
     /// Whether a follower snapshot offered while leading is still staged.

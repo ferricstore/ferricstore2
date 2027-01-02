@@ -2,6 +2,7 @@ mod apply;
 mod decided;
 mod inline;
 mod told;
+mod turns;
 
 use openraft::type_config::TypeConfigExt;
 use openraft::type_config::async_runtime::watch::WatchSender;
@@ -244,7 +245,7 @@ impl ReplicatedMachine for Slow {
 fn a_promotion_that_ends_after_leadership_moved_is_undone() -> TestResult {
     let machine = Arc::new(Slow::default());
     let bridge = Bridge::new(Arc::clone(&machine) as _, (1, 7), store()?);
-    let leader_term = bridge.leader_term();
+    let leader_term = bridge.leading().term();
     let mut metrics = openraft::RaftMetrics::new_initial(1);
     let voters = std::collections::BTreeSet::from([1]);
     metrics.current_leader = Some(1);

@@ -105,9 +105,10 @@ struct Owed {
     /// The listed members missing from the membership. None while the leader
     /// is to go: whichever member leads next adds them.
     missing: Vec<u64>,
-    /// Whether it is to hand leadership on: it leads without voting, is
-    /// stopping (ADR-034) or yields to a member with more room (ADR-060).
-    goes: bool,
+    /// The term it leads in, when it is to hand leadership on: it leads
+    /// without voting, is stopping (ADR-034) or yields to a member with more
+    /// room (ADR-060).
+    goes: Option<u64>,
     /// The voter to hand leadership to, once it may.
     to: Option<u64>,
 }
@@ -150,7 +151,7 @@ where
         .flatten();
     Owed {
         missing: Vec::new(),
-        goes: true,
+        goes: Some(metrics.current_term),
         to,
     }
 }
@@ -219,7 +220,7 @@ pub(in super::super) async fn keep<SM>(
             let _added = raft.add_learner(member, (), false).await;
         }
         // Asked from the first look on, which stops the machine.
-        let rests = owed.goes && bridge.rests();
+        let rests = owed.goes.is_some_and(|term| bridge.rests(term));
         if let Some(to) = handing.now(owed.to.filter(|_| rests))
             && raft.trigger().transfer_leader(to).await.is_err()
         {

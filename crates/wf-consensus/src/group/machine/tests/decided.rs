@@ -55,19 +55,19 @@ fn a_machine_holding_a_round_not_applied_is_not_captured() -> TestResult {
 #[test]
 fn leadership_is_handed_on_once_every_round_decided_is_applied() -> TestResult {
     let (bridge, _machine) = bridge(false)?;
-    assert!(bridge.rests(), "it decided nothing");
+    assert!(bridge.rests(2), "it decided nothing");
     bridge.handed().add(3);
     bridge.handed().add(4);
-    assert!(!bridge.rests());
+    assert!(!bridge.rests(2));
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     runtime.block_on(bridge.take(own(4), &mut Vec::new()))?;
-    assert!(!bridge.rests(), "the second is on its way");
+    assert!(!bridge.rests(2), "the second is on its way");
     runtime.block_on(bridge.take(own(5), &mut Vec::new()))?;
-    assert!(bridge.rests());
+    assert!(bridge.rests(2));
     bridge.handed().add(3);
-    assert!(!bridge.rests());
+    assert!(!bridge.rests(2));
     bridge.handed().lose();
-    assert!(bridge.rests(), "nobody waits for a node that is stopped");
+    assert!(bridge.rests(2), "nobody waits for a node that is stopped");
     Ok(())
 }
 
@@ -155,7 +155,7 @@ fn promote_refuses_when_uncommitted_local_rounds_remain() -> TestResult {
         err.is_err(),
         "must refuse promotion with uncommitted rounds"
     );
-    assert_eq!(bridge.leader_term().load(Ordering::Acquire), 0);
+    assert_eq!(bridge.leading().term().load(Ordering::Acquire), 0);
     Ok(())
 }
 
@@ -175,7 +175,7 @@ fn non_voter_leader_is_not_promoted() -> TestResult {
     let _set = bridge.metrics.set(watched);
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     runtime.block_on(bridge.take(blank(5, 10), &mut Vec::new()))?;
-    assert_eq!(bridge.leader_term().load(Ordering::Acquire), 0);
+    assert_eq!(bridge.leading().term().load(Ordering::Acquire), 0);
     Ok(())
 }
 
@@ -200,14 +200,14 @@ fn install_reconciles_own_applied_allowing_capture_and_promote() -> TestResult {
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     let before_install = runtime.block_on(bridge.take(blank(6, 11), &mut Vec::new()));
     assert!(before_install.is_err());
-    assert_eq!(bridge.leader_term().load(Ordering::Acquire), 0);
+    assert_eq!(bridge.leading().term().load(Ordering::Acquire), 0);
 
     let snap = received(&bridge.store(), 12)?;
     runtime.block_on(bridge.install(snap.snapshot.id(), Some(&snap.meta)))?;
     assert_eq!(captured(&bridge), Some((Some(12), true)));
 
     runtime.block_on(bridge.take(blank(6, 13), &mut Vec::new()))?;
-    assert_eq!(bridge.leader_term().load(Ordering::Acquire), 6);
+    assert_eq!(bridge.leading().term().load(Ordering::Acquire), 6);
     Ok(())
 }
 
@@ -262,7 +262,7 @@ fn install_does_not_reconcile_when_round_handed_concurrently() -> TestResult {
     assert!(bridge.capture().is_none());
     let err = runtime.block_on(bridge.take(blank(7, 15), &mut Vec::new()));
     assert!(err.is_err());
-    assert_eq!(bridge.leader_term().load(Ordering::Acquire), 0);
+    assert_eq!(bridge.leading().term().load(Ordering::Acquire), 0);
     Ok(())
 }
 
@@ -305,7 +305,7 @@ impl ReplicatedMachine for EndedWhilePromoted {
 fn a_promotion_whose_term_the_watcher_ended_meanwhile_is_undone() -> TestResult {
     let machine = Arc::new(EndedWhilePromoted::default());
     let bridge = Bridge::new(Arc::clone(&machine) as _, (1, 7), store()?);
-    let _set = machine.leader_term.set(bridge.leader_term());
+    let _set = machine.leader_term.set(bridge.leading().term());
     let mut metrics = openraft::RaftMetrics::new_initial(1);
     let voters = BTreeSet::from([1]);
     metrics.current_leader = Some(1);

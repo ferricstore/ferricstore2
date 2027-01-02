@@ -252,6 +252,15 @@ machine's cores: since 10 Dec a node on its own defaults to a shard a CPU
    called its first round lost, and a lost round stops the node. It asks for
    the leader and the term now. Under load, a lone voter did this in 17 of
    3,900 runs of the election tests.
+   What is heard late can also be that a term is over. The bridge promotes the
+   machine, and the watcher demotes it when the metrics say that the member no
+   longer leads; they are two tasks. The watcher could look at the term, find it
+   over, and demote only after the member had been elected again and the bridge
+   had promoted the machine for the new term: again a leader that refused every
+   request. The term and the machine now change together, under one lock
+   (`machine/leading.rs`, `Leading`), and a member that is to hand leadership on
+   names the term it means. Found by review;
+   `a_machine_told_late_that_a_term_is_over_leads_in_the_next` opens the gap.
 
 ## Consequences
 

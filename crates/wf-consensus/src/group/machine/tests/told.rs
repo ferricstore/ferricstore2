@@ -58,7 +58,7 @@ fn applied(bridge: &Bridge, meanwhile: impl FnOnce() -> TestResult) -> TestResul
         taken.map_err(|_| io::Error::other("the entry was never applied"))??;
         Ok::<(), Box<dyn std::error::Error>>(())
     })?;
-    Ok(bridge.leader_term().load(Ordering::Acquire))
+    Ok(bridge.leading().term().load(Ordering::Acquire))
 }
 
 /// A bridge whose member said `first`, and where it says what follows.

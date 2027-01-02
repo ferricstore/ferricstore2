@@ -8,6 +8,7 @@ use wf_storage::log::{EntryLog, GroupLogLimits};
 use wf_storage::snapshot::files::group::GroupSnapshots;
 
 use super::super::MAX_FRAME_BYTES;
+use super::super::machine::Leading;
 use super::super::proposer::Proposer;
 use super::super::testing::{Machine, Root, TestResult, runtime};
 use super::snapshots::due;
@@ -152,14 +153,11 @@ fn a_member_that_does_not_lead_keeps_its_machine_demoted() -> TestResult {
     let (publish, watched) =
         <super::super::Config as TypeConfigExt>::watch_channel(metrics.clone());
     let machine = Arc::new(Counted::default());
-    let leader_term = Arc::new(std::sync::atomic::AtomicU64::new(1));
+    let leading = Leading::of(Arc::clone(&machine) as _);
+    let leader_term = leading.term();
+    leader_term.store(1, std::sync::atomic::Ordering::Release);
     let runtime = runtime()?;
-    let watching = runtime.spawn(watch::watch(
-        watched,
-        1,
-        Arc::clone(&machine) as _,
-        Arc::clone(&leader_term),
-    ));
+    let watching = runtime.spawn(watch::watch(watched, 1, leading));
     let demoted = |at_least: usize| -> bool {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while std::time::Instant::now() < until {

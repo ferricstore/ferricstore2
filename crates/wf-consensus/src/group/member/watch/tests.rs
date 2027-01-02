@@ -18,6 +18,7 @@ use wf_ports::consensus::log::{
 
 use super::{Due, demotes, due, watch};
 use crate::group::Config;
+use crate::group::machine::Leading;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -90,14 +91,11 @@ type WatchHarness = (
 
 fn spawn_watch(id: u64, term: u64, initial: RaftServerMetrics<Config>) -> WatchHarness {
     let machine = Arc::new(CountingDemote::default());
-    let leader_term = Arc::new(AtomicU64::new(term));
+    let leading = Leading::of(Arc::clone(&machine) as _);
+    let leader_term = leading.term();
+    leader_term.store(term, Ordering::Release);
     let (tx, rx) = Config::watch_channel(initial);
-    let task = tokio::spawn(watch(
-        rx,
-        id,
-        Arc::clone(&machine) as _,
-        Arc::clone(&leader_term),
-    ));
+    let task = tokio::spawn(watch(rx, id, leading));
     (machine, leader_term, tx, task)
 }
 

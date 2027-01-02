@@ -218,7 +218,8 @@ pub type Told = Box<dyn FnOnce(Option<Vec<u8>>) + Send>;
 
 /// The replicated state a group's committed entries change (ADR-018): the
 /// consensus adapter hands it other members' proposals in commit order, and
-/// tells it when this member starts and stops leading.
+/// tells it when this member starts and stops leading, one after the other:
+/// [`Self::promote`] and [`Self::demote`] are never called at once.
 pub trait ReplicatedMachine: Send + Sync {
     /// Applies committed proposals in order; `done` once applied.
     fn apply(&self, proposals: Vec<CommittedProposal>, done: Applied);

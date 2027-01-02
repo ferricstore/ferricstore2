@@ -3,7 +3,6 @@
 //! (ADR-031). And why the member's Raft core stopped by itself, once it did
 //! (ADR-046).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures_util::FutureExt;
@@ -12,9 +11,9 @@ use openraft::metrics::RaftServerMetrics;
 use openraft::type_config::alias::WatchReceiverOf;
 use openraft::type_config::async_runtime::watch::WatchReceiver;
 use openraft::{RaftMetrics, ServerState};
-use wf_ports::consensus::log::ReplicatedMachine;
 
 use super::super::Config;
+use super::super::machine::Leading;
 use super::super::transport::Transport;
 use super::Member;
 
@@ -127,8 +126,7 @@ fn demotes(leader_term: &AtomicU64, due: Due) -> bool {
 pub(super) async fn watch(
     mut metrics: WatchReceiverOf<Config, RaftServerMetrics<Config>>,
     id: u64,
-    machine: Arc<dyn ReplicatedMachine>,
-    leader_term: Arc<AtomicU64>,
+    leading: Leading,
 ) {
     let mut logged = None;
     loop {
@@ -142,13 +140,9 @@ pub(super) async fn watch(
             }
             due(&seen, id)
         };
-        if demotes(&leader_term, owed) {
-            machine.demote();
-        }
+        leading.end_if(|term| demotes(term, owed));
         if metrics.changed().await.is_err() {
-            if demotes(&leader_term, Due::Stopped) {
-                machine.demote();
-            }
+            leading.end_if(|term| demotes(term, Due::Stopped));
             return;
         }
     }
