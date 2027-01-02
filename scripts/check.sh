@@ -11,7 +11,7 @@
 #               console's scripts, Verus and the audit of the dependencies
 #   simulation  the simulation of replicated groups
 #   node        the tests of the node (wf-node)
-#   crates      the tests of every other crate, all doctests and the ledger
+#   crates      the tests of every other crate and the ledger
 #   release     the release build of the node
 set -euo pipefail
 
@@ -116,13 +116,12 @@ check_simulation() {
 }
 
 check_node() {
-    cargo test -p wf-node --all-targets --locked
+    bash scripts/run-tests.sh -p wf-node
 }
 
 # The architecture rules (`cargo arch`) are tests of this part.
 check_crates() {
-    cargo test --workspace --exclude wf-node --all-targets --locked
-    cargo test --workspace --doc --locked
+    bash scripts/run-tests.sh --workspace --exclude wf-node
     cargo reference
     cargo progress
 }

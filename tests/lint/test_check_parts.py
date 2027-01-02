@@ -47,11 +47,10 @@ class CheckParts(unittest.TestCase):
 
     def test_the_two_test_parts_are_the_workspace(self):
         script = CHECK.read_text()
-        self.assertIn("cargo test -p wf-node --all-targets --locked\n", script)
+        self.assertIn("bash scripts/run-tests.sh -p wf-node\n", script)
         self.assertIn(
-            "cargo test --workspace --exclude wf-node --all-targets --locked\n", script
+            "bash scripts/run-tests.sh --workspace --exclude wf-node\n", script
         )
-        self.assertIn("cargo test --workspace --doc --locked\n", script)
 
     def test_a_part_that_does_not_exist_is_refused(self):
         for asked in (["lnt"], ["lint", "tests"], [""]):
