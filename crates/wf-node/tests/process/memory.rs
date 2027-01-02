@@ -40,8 +40,10 @@ fn an_idle_node_gives_back_what_a_burst_freed() -> TestResult {
         assert_eq!(status, 200, "{answer}");
     }
     let most = held(node.id())?;
-    // Threads keep some for their next requests.
-    let settled = before + 64 * 1024 * 1024;
+    // Threads keep some for their next requests: 36 to 61 MiB in 70 runs on
+    // GitHub's machines, and a little over 64 twice. A node whose allocator
+    // gives nothing back keeps 146.
+    let settled = before + 96 * 1024 * 1024;
     // The payloads go to disk first, which took a busy runner over ten.
     let until = Instant::now() + Duration::from_secs(30);
     let mut least = most;
