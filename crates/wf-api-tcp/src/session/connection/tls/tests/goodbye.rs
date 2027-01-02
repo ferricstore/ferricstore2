@@ -2,19 +2,23 @@
 //! (ADR-071), so that its client can read what it was told.
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Waker};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio::time::Instant;
+use wf_application::commands::flow::Term;
 
 use super::super::super::super::dispatch::Context;
 use super::super::super::super::stop::Stop;
 use super::super::super::super::watchers::{Watchers, Watching};
 use super::super::super::super::{Connections, InFlight};
 use super::super::{DuplexConn, run_stream};
-use super::{TestResult, connect_duplex, make_context, ping_frame, read_reply};
+use super::{
+    ReorderService, TestResult, connect_duplex, flow_get_frame, make_context, make_context_with,
+    ping_frame, read_reply,
+};
 
 /// What the pipe between the client and the server holds.
 const PIPE: usize = 1024;
@@ -245,6 +249,43 @@ fn a_connection_that_says_goodbye_holds_nothing_of_its_requests() -> TestResult 
         assert_eq!(conn.frames.held_bytes(), 0);
         assert_eq!(conn.out.held_bytes(), 0);
         assert!(!conn.budget.has_local_reserves());
+        Ok(())
+    })
+}
+
+/// Once no request is read any more, what was read of one is given back,
+/// and not only when the last answer is there and sent.
+#[test]
+fn a_connection_that_waits_for_its_last_answer_holds_nothing_it_read() -> TestResult {
+    const SENT: usize = 1024 * 1024;
+    stopped_clock()?.block_on(async {
+        let (mut client, server_io) = duplex(2 * SENT);
+        let connections = Connections::default();
+        let service = Arc::new(ReorderService {
+            replies: Mutex::new(Vec::new()),
+        });
+        let context = make_context_with(service.clone(), InFlight::default(), connections);
+        let mut conn = DuplexConn::new(server_io, context, None);
+        let drive = |conn: &mut DuplexConn<DuplexStream>| {
+            conn.poll_step(&mut TaskContext::from_waker(Waker::noop()))
+                .is_pending()
+        };
+        let mut large = ping_frame(2, &vec![b'z'; 2 * SENT])?;
+        large.truncate(SENT);
+        client.write_all(&flow_get_frame(1, b"late")?).await?;
+        client.write_all(&large).await?;
+        assert!(drive(&mut conn));
+        assert!(conn.frames.held_bytes() >= SENT);
+
+        tokio::time::advance(connections.frame_timeout).await;
+        assert!(drive(&mut conn), "ended before its last answer");
+        assert_eq!(conn.frames.held_bytes(), 0);
+
+        let reply = service.replies.lock().map_err(|_| "poisoned")?.pop();
+        reply.ok_or("the request was not taken")?(Ok(Term::Nil));
+        assert!(drive(&mut conn), "left with no goodbye");
+        assert_eq!(read_reply(&mut client).await?.0, 1);
+        assert_eq!(client.read(&mut [0; 8]).await?, 0);
         Ok(())
     })
 }

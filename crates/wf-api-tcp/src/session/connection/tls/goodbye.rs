@@ -30,14 +30,12 @@ impl<S: DuplexStream> DuplexConn<S> {
         }
     }
 
-    /// Gives back what the connection held for its requests, and begins to
-    /// say goodbye: every answer is written.
+    /// Gives back what the connection held for its answers, and begins to
+    /// say goodbye: every one is written.
     pub(super) fn begin_goodbye(&mut self, cx: &mut TaskContext<'_>) -> Poll<Step> {
         let ReadStage::Eof { unread } = self.stage else {
             return Poll::Ready(Step::Exit);
         };
-        self.frames.release_all();
-        self.batch_ops = Vec::new();
         self.out.shrink_idle();
         self.budget.release_idle_reserves();
         let now = TokioInstant::now();

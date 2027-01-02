@@ -141,6 +141,8 @@ impl<S: DuplexStream> DuplexConn<S> {
         }
     }
 
+    /// Reads no request any more, and gives back what was read of one: the
+    /// last answers may take a while, and the connection waits for them.
     fn enter_eof(&mut self) {
         if matches!(
             self.stage,
@@ -151,6 +153,8 @@ impl<S: DuplexStream> DuplexConn<S> {
         self.stage = ReadStage::Eof {
             unread: self.reads_on(),
         };
+        self.frames.release_all();
+        self.batch_ops = Vec::new();
         if let Some(subscriptions) = self.context.subscriptions.take() {
             subscriptions.cancel_all();
         }
