@@ -40,7 +40,7 @@ mkdir -- "$logs/starts"
 cat >"$logs/record" <<'RECORD'
 {
     export -p
-    printf 'cd -- %q\nexec' "$PWD"
+    printf 'cd -- %q || exit\nexec' "$PWD"
     printf ' %q' "$@"
     printf ' "$@"\n'
 } >"$WF_RUN_LOGS/starts/${1##*/}"
