@@ -233,8 +233,8 @@ fn one_that_is_on_the_node_is_not_archived_any_more() -> TestResult {
     let path = directory("archive-erase-here")?;
     let node = packed(&path, &store, &["a", "x"])?;
     // One that came back, one that never went, and one that waits for its pack.
-    restore(&node, "a", &[("retention_ttl_ms", Term::Int(1_500))])??;
-    finish(&node, "t", "b", 1_500)?;
+    restore(&node, "a", &[("retention_ttl_ms", Term::Int(6_000))])??;
+    finish(&node, "t", "b", 6_000)?;
     let finished = || text("finished");
     assert_eq!(erase(&node, "a", &[])??, erased(1, 1, finished()));
     assert_eq!(erase(&node, "b", &[])??, erased(0, 0, finished()));

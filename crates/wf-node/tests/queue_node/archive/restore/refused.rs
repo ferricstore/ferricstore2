@@ -74,7 +74,11 @@ fn one_that_may_not_be_the_last_needs_its_time() -> TestResult {
     };
     let early = [("to_ms", Term::Int(at))];
     assert_eq!(archived(&node, "a", &early)?, first);
-    let told = restore(&node, "a", &[("to_ms", Term::Int(at + 86_400_000))])??;
+    let late = [
+        ("to_ms", Term::Int(at + 86_400_000)),
+        ("retention_ttl_ms", Term::Int(3_600_000)),
+    ];
+    let told = restore(&node, "a", &late)??;
     assert_eq!(pack(&told), pack(&first));
     let Term::List(unreadable) = field(&field(&told, "archive"), "unreadable") else {
         return Err(format!("{told:?}").into());
@@ -204,7 +208,7 @@ fn a_value_that_cannot_be_read_is_not_taken_from_the_pack() -> TestResult {
 fn a_value_that_cannot_be_read_is_not_an_earlier_one() -> TestResult {
     let path = directory("archive-restore-earlier")?;
     let node = open(&path, 2)?;
-    let short = ("retention_ttl_ms", Term::Int(200));
+    let short = ("retention_ttl_ms", Term::Int(2_000));
     let long = ("retention_ttl_ms", Term::Int(3_600_000));
     finish_in(
         &node,
@@ -254,8 +258,8 @@ fn one_whose_last_run_was_deleted_needs_its_time() -> TestResult {
     let node = packed(&path, &store, &["a"])?;
     let first = archived(&node, "a", &[])?;
     let before = store.names();
-    finish(&node, "t", "a", 1)?;
-    until_packed(&node, "audit", 2)?;
+    drop(node);
+    let node = packed_too(&path, &store, &["a"], 2)?;
     let Term::Bin(last) = pack(&archived(&node, "a", &[])?) else {
         return Err("no pack".into());
     };

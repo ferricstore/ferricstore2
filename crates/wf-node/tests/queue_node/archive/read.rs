@@ -47,13 +47,27 @@ pub(super) fn fields(flow: &Term, without: &[&str]) -> TestResult<Vec<(Vec<u8>, 
 pub(super) fn packed(path: &Path, store: &Arc<Store>, ids: &[&str]) -> TestResult<QueueNode> {
     let node = archiving(path, store)?;
     policy(&node, "t", text("audit"))?;
+    drop(node);
+    packed_too(path, store, ids, i64::try_from(ids.len())?)
+}
+
+/// Has Flows `ids` in packs too, which makes `flows` of them. They are on disk
+/// before they are packed: one that goes there meanwhile is in two packs
+/// (ADR-068, decision 7).
+pub(super) fn packed_too(
+    path: &Path,
+    store: &Arc<Store>,
+    ids: &[&str],
+    flows: i64,
+) -> TestResult<QueueNode> {
+    let node = archiving(path, store)?;
     for id in ids {
         finish(&node, "t", id, 1)?;
     }
     until_on_disk(&node, i64::try_from(ids.len())?)?;
     drop(node);
     let node = at_once(path, store)?;
-    until_packed(&node, "audit", i64::try_from(ids.len())?)?;
+    until_packed(&node, "audit", flows)?;
     Ok(node)
 }
 
@@ -175,8 +189,8 @@ fn the_last_flow_of_an_id_is_told_and_an_earlier_one_by_its_time() -> TestResult
         return Err(format!("{first:?}").into());
     };
     std::thread::sleep(Duration::from_millis(2));
-    finish(&node, "t", "a", 1)?;
-    until_packed(&node, "audit", 2)?;
+    drop(node);
+    let node = packed_too(&path, &store, &["a"], 2)?;
     let last = archived(&node, "a", &[])?;
     assert_ne!(field(&last, "updated_at_ms"), Term::Int(finished));
     assert_ne!(pack(&last), pack(&first));

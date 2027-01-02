@@ -10,8 +10,8 @@ use wf_application::commands::queue::ServiceError;
 
 use super::list::{ids, list, three};
 use super::{
-    Store, TestResult, archived, at_once, directory, field, map, open, pack, packed, run, says,
-    text,
+    Store, TestResult, archived, at_once, directory, field, map, open, pack, packed, packed_too,
+    run, says, text,
 };
 
 /// What `node` says in place of Flow `id` of partition `p`.
@@ -157,8 +157,8 @@ fn a_later_flow_that_was_deleted_is_told_with_the_one_before() -> TestResult {
     let node = packed(&path, &store, &["a"])?;
     let first = archived(&node, "a", &[])?;
     let before = store.names();
-    super::finish(&node, "t", "a", 1)?;
-    super::until_packed(&node, "audit", 2)?;
+    drop(node);
+    let node = packed_too(&path, &store, &["a"], 2)?;
     let names = store.names();
     let flows = names
         .iter()

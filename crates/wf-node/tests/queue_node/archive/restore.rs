@@ -16,7 +16,7 @@ use super::super::call;
 use super::super::replica::{MEMBERS, open_with, peers, serving};
 use super::aside::has;
 use super::packs::{until_on_disk, until_packed};
-use super::read::{archived, fields, pack, packed};
+use super::read::{archived, fields, pack, packed, packed_too};
 use super::status::{count, status, until};
 use super::{
     Answer, Store, TestResult, archive, archiving, at_once, directory, field, finish, finish_in,
