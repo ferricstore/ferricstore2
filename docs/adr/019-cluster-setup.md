@@ -85,6 +85,10 @@ and answers `GET /health/live` and `GET /health/ready` on
   `ferricstore_group_votes` say that it does not vote then (2 Jan 2027; they
   said it did). Found as a test that stopped a member that soon: with another
   one down, the group had no leader, and nothing told why.
+  To write the mark first would close that gap and open a worse one. A member
+  with the mark does not ask, and only one that asked forms a new group: were the
+  lowest voter stopped after its mark and before it formed the group, nobody ever
+  would.
 - **A leader takes back a follower that lost its data:** the leader had
   recorded how far that follower's log matched, and OpenRaft stops it when
   the follower's log goes back (a panic in debug builds; in release builds
