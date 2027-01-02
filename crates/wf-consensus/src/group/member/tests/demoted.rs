@@ -34,6 +34,12 @@ struct Deciding {
     outcome: Sender<Outcome>,
 }
 
+impl Deciding {
+    fn serves(&self) -> bool {
+        *self.serving.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 impl ReplicatedMachine for Deciding {
     fn apply(&self, _proposals: Vec<CommittedProposal>, done: Applied) {
         done(Ok(()));
@@ -72,6 +78,7 @@ impl ReplicatedMachine for Deciding {
 struct Started {
     member: Member,
     proposer: Proposer,
+    machine: Arc<Deciding>,
     outcomes: Receiver<Outcome>,
     _runtime: Runtime,
 }
@@ -115,13 +122,15 @@ fn three(root: &Root) -> TestResult<BTreeMap<u64, Started>> {
             serving: Mutex::new(false),
             outcome,
         });
+        let port = Arc::clone(&machine) as _;
         let (member, proposer) =
-            Member::start_with_proposer(runtime.handle(), config, stores, machine, &slot)?;
+            Member::start_with_proposer(runtime.handle(), config, stores, port, &slot)?;
         members.insert(
             id,
             Started {
                 member,
                 proposer,
+                machine,
                 outcomes,
                 _runtime: runtime,
             },
@@ -146,6 +155,31 @@ fn serving(members: &BTreeMap<u64, Started>, not: Option<u64>) -> TestResult<u64
     Err("no member serves".into())
 }
 
+/// Has `asked` give member `member` its role.
+fn change(asked: &Started, (member, role): (u64, Role)) -> TestResult {
+    let (sender, changed) = mpsc::channel();
+    asked.member.change(
+        (member, role),
+        Box::new(move |outcome| {
+            let _sent = sender.send(outcome);
+        }),
+    );
+    assert_eq!(changed.recv_timeout(WAIT)?, Ok(()), "{role:?}");
+    Ok(())
+}
+
+/// Waits until `holds`, which `what` says in words.
+fn until(what: &str, holds: impl Fn() -> bool) -> TestResult {
+    let until = Instant::now() + WAIT;
+    while !holds() {
+        if Instant::now() > until {
+            return Err(format!("never: {what}").into());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
 /// The round a shard was deciding while its member was demoted commits:
 /// the member still leads, in the term the round was decided in.
 #[test]
@@ -154,17 +188,32 @@ fn a_round_decided_before_a_demotion_and_handed_on_after_it_commits() -> TestRes
     let members = three(&root)?;
     let first = serving(&members, None)?;
     let leader = members.get(&first).ok_or("no leader")?;
-    let (sender, changed) = mpsc::channel();
-    leader.member.change(
-        (first, Role::Replica),
-        Box::new(move |outcome| {
-            let _sent = sender.send(outcome);
-        }),
-    );
-    assert_eq!(changed.recv_timeout(WAIT)?, Ok(()));
+    change(leader, (first, Role::Replica))?;
     assert_eq!(leader.outcomes.recv_timeout(WAIT)?, Ok(()));
     // Leadership then goes to a voter.
     serving(&members, Some(first))?;
+    for (_, started) in members {
+        started.member.shutdown();
+    }
+    Ok(())
+}
+
+/// A leader demoted and made a voter again at once, before it handed
+/// leadership on, does not stay a leader that takes nothing: a member serves.
+#[test]
+fn a_leader_made_a_voter_again_at_once_leaves_a_member_that_serves() -> TestResult {
+    let root = Root::new();
+    let members = three(&root)?;
+    let first = serving(&members, None)?;
+    let leader = members.get(&first).ok_or("no leader")?;
+    change(leader, (first, Role::Replica))?;
+    until("the demoted leader takes no more", || {
+        !leader.machine.serves()
+    })?;
+    change(leader, (first, Role::Voter))?;
+    until("a member serves", || {
+        members.values().any(|started| started.machine.serves())
+    })?;
     for (_, started) in members {
         started.member.shutdown();
     }

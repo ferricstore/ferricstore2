@@ -97,7 +97,10 @@ fn a_round_handed_while_the_machine_was_written_returns_empty_first_build() -> T
 }
 
 /// Member 1's blank entry for `term` at `index`.
-fn blank(term: u64, index: u64) -> openraft::type_config::alias::EntryOf<crate::group::Config> {
+pub(super) fn blank(
+    term: u64,
+    index: u64,
+) -> openraft::type_config::alias::EntryOf<crate::group::Config> {
     openraft::Entry {
         log_id: codec::log_id(EntryId {
             term,

@@ -161,6 +161,13 @@ where
     loop {
         let wanted = || needed(&raft.metrics().borrow_watched(), (member, role));
         let edit = match wanted() {
+            // It leads without a vote: its machine takes nothing more in this
+            // term, so it hands leadership on, and whoever leads then makes it
+            // a voter again. Made one at once it would stay a leader that
+            // takes nothing.
+            Needed::Edit(..) if (member, role) == (reach.own.member, Role::Voter) => {
+                return Err(LEADER_CHANGED.to_owned());
+            }
             Needed::Edit(edit, left) => match voting::carried(raft, reach, &left).await {
                 // Asking takes a while, in which another change may be made.
                 // The metrics show one from its append on, and Raft refuses

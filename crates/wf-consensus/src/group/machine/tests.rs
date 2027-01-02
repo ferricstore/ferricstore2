@@ -1,6 +1,7 @@
 mod apply;
 mod decided;
 mod inline;
+mod told;
 
 use openraft::type_config::TypeConfigExt;
 use openraft::type_config::async_runtime::watch::WatchSender;

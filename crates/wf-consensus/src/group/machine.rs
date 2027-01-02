@@ -9,7 +9,7 @@
 //! leader must be this member too). Other proposals go to the machine in
 //! commit order. The blank entry a new leader commits
 //! promotes the machine once it is this member's, in the term it leads, so
-//! every earlier entry was applied first. A follower's machine is captured
+//! every earlier entry was applied first (`leading`). A follower's machine is captured
 //! for snapshots (phase 3); a leader's is not, since its shards hold rounds
 //! not yet committed: a leader keeps a follower's snapshot it was offered
 //! instead, so it can drop its log behind it. A demoted leader's shards may
@@ -18,6 +18,7 @@
 //! which another round was handed is dropped (ADR-041).
 
 mod contiguity;
+mod leading;
 mod snapshots;
 #[cfg(test)]
 mod tests;
@@ -25,7 +26,7 @@ mod tests;
 use std::future::{Future, ready};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use futures_util::TryStreamExt;
 use futures_util::stream::Stream;
@@ -34,13 +35,11 @@ use openraft::type_config::alias::{
     EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, WatchReceiverOf,
 };
 
-use openraft::type_config::async_runtime::watch::WatchReceiver;
 use openraft::{EntryPayload, OptionalSend, RaftMetrics, Snapshot, SnapshotMeta, StoredMembership};
-use tokio::sync::oneshot;
+use tokio::sync::{SetOnce, oneshot};
 use wf_ports::consensus::log::{Applied, CommittedProposal, ReplicatedMachine, SnapshotStore};
 
 use super::proposer::Handed;
-use super::roles::{self, Role};
 use super::snapshot::{self, Capture, Current, Stored};
 use super::supplies::Supplies;
 use super::{Config, Proposal};
@@ -89,7 +88,7 @@ pub(crate) struct Bridge {
     /// A follower's snapshot offered to this member while it leads.
     offered: Arc<Mutex<Option<Taken>>>,
     /// The member's metrics, once its Raft runs.
-    pub(super) metrics: Arc<OnceLock<WatchReceiverOf<Config, RaftMetrics<Config>>>>,
+    pub(super) metrics: Arc<SetOnce<WatchReceiverOf<Config, RaftMetrics<Config>>>>,
     /// The rounds with changes this start's proposer was handed.
     handed: Arc<Handed>,
     /// This start's own entries applied: the rounds its machine took as
@@ -129,7 +128,7 @@ impl Bridge {
             store,
             current: Current::default(),
             offered: Arc::default(),
-            metrics: Arc::new(OnceLock::new()),
+            metrics: Arc::new(SetOnce::new()),
             handed: Arc::default(),
             own_applied: Arc::default(),
             leader_term: Arc::default(),
@@ -176,61 +175,6 @@ impl Bridge {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
-    }
-
-    /// Whether this member leads in `term` now, voting or not.
-    fn led_in(&self, term: u64) -> bool {
-        self.metrics.get().is_some_and(|metrics| {
-            let metrics = metrics.borrow_watched();
-            metrics.running_state.is_ok()
-                && metrics.current_leader == Some(self.id)
-                && metrics.current_term == term
-        })
-    }
-
-    /// Whether this member leads as a voter in `term` now.
-    fn leads_in(&self, term: u64) -> bool {
-        self.led_in(term)
-            && self.metrics.get().is_some_and(|metrics| {
-                roles::held(&metrics.borrow_watched(), self.id) == Some(Role::Voter)
-            })
-    }
-
-    /// Promotes the machine for `term`, every earlier entry applied. Refuses
-    /// promotion if uncommitted local rounds remain from an earlier term so
-    /// the leader cannot diverge silently. A promotion that ends after another
-    /// member took over is undone: the watcher may have demoted the machine
-    /// before it ended, and cleared its term, so it will not demote it again.
-    /// A member that leads on without voting keeps the term: it still
-    /// proposes the rounds its shards decided.
-    async fn promote(
-        &self,
-        term: u64,
-        pending: &mut Vec<CommittedProposal>,
-        last_log_id: &mut Option<LogIdOf<Config>>,
-    ) -> io::Result<()> {
-        self.flush_and_commit(pending, last_log_id).await?;
-        if self.handed.total() != self.own_applied.load(Ordering::Acquire) {
-            return Err(failed(
-                &"uncommitted local rounds remain from an earlier term",
-            ));
-        }
-        self.leader_term.store(term, Ordering::Release);
-        if let Err(error) = machine_call(|done| self.machine.promote(done)).await {
-            let _cleared =
-                self.leader_term
-                    .compare_exchange(term, 0, Ordering::AcqRel, Ordering::Acquire);
-            return Err(error);
-        }
-        if self.leader_term.load(Ordering::Acquire) != term || !self.leads_in(term) {
-            if !self.led_in(term) {
-                let _cleared =
-                    self.leader_term
-                        .compare_exchange(term, 0, Ordering::AcqRel, Ordering::Acquire);
-            }
-            self.machine.demote();
-        }
-        Ok(())
     }
 
     /// Applies any buffered peer proposals and advances the stored position
@@ -289,7 +233,7 @@ impl Bridge {
             }
             EntryPayload::Blank => {
                 let leader = entry.log_id.leader_id;
-                if leader.node_id == self.id && self.leads_in(leader.term) {
+                if leader.node_id == self.id && self.comes_to_lead(leader.term).await {
                     self.promote(leader.term, pending, last_log_id).await?;
                 }
                 *last_log_id = Some(entry.log_id);
