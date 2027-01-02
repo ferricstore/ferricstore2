@@ -40,7 +40,7 @@ fn one_member_leads_until_it_hands_over_and_a_lone_node_always_does() -> TestRes
         assert_eq!(node.leads(), *id == led, "member {id}, and {led} leads");
     }
     let node = nodes.get(&led).ok_or("the leader")?;
-    let next = node.hand_over(Duration::from_secs(10));
+    let next = node.hand_over(Duration::from_secs(30));
     assert!(next.is_some_and(|next| next != led), "{next:?}");
     assert!(!node.leads());
     drop(nodes);

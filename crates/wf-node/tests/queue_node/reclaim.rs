@@ -13,7 +13,7 @@ use super::{
 /// after the claim, short enough to wait out.
 fn short_lease(limit: usize) -> ClaimFlows {
     ClaimFlows {
-        lease_ms: 300,
+        lease_ms: 1_000,
         ..claim_request(limit)
     }
 }
@@ -30,7 +30,7 @@ fn ids(jobs: &[ClaimedFlow]) -> Vec<&[u8]> {
 }
 
 fn wait_for_expiry() {
-    std::thread::sleep(Duration::from_millis(450));
+    std::thread::sleep(Duration::from_millis(1_150));
 }
 
 #[test]

@@ -29,7 +29,8 @@ pub(super) fn run_complete_and_claim(
             let _sent = tx.send(result);
         }),
     );
-    Ok(rx.recv_timeout(Duration::from_secs(5))??)
+    // As long as `call` waits for every other answer.
+    Ok(rx.recv_timeout(Duration::from_secs(30))??)
 }
 
 pub(super) type PackedItem<'a> = (&'a [u8], Option<&'a [u8]>, &'a [u8], u64);
