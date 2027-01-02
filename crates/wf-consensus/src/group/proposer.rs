@@ -164,6 +164,9 @@ impl Proposer {
             proposal,
             done,
         }) {
+            if returned.0.proposal.is_some() {
+                self.handed.lose();
+            }
             (returned.0.done)(Err("the group's proposer stopped".to_owned()));
         }
     }

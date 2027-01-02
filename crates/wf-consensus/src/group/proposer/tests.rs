@@ -73,6 +73,34 @@ fn a_leader_whose_disk_has_not_saved_its_last_vote_proposes() {
     assert!(!leads(&following, 4));
 }
 
+/// The round was counted already, and a member that is to hand leadership on
+/// waits for every round counted.
+#[test]
+fn a_round_refused_since_the_proposer_stopped_is_lost() {
+    let (rounds, queue) = tokio::sync::mpsc::unbounded_channel();
+    let proposer = super::Proposer {
+        epoch: 7,
+        rounds,
+        handed: Arc::default(),
+        leader_term: Arc::default(),
+    };
+    drop(queue);
+    let refused = Arc::new(Mutex::new(0));
+    let done = || -> super::Committed {
+        let refused = Arc::clone(&refused);
+        Box::new(move |result| {
+            if result.is_err() {
+                *refused.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+            }
+        })
+    };
+    proposer.propose(0, None, done());
+    assert!(!proposer.handed.lost(), "it changes nothing");
+    proposer.propose(0, Some(b"round".to_vec()), done());
+    assert!(proposer.handed.lost());
+    assert_eq!(*refused.lock().unwrap_or_else(PoisonError::into_inner), 2);
+}
+
 #[test]
 fn group_responder_and_lane_tracker_preserve_fifo_and_fail_stop() {
     let handed = Arc::new(super::Handed::default());
