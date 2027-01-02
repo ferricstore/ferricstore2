@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::TestResult;
-use super::issued::{Login, SCALER, ask, claim, led, node};
+use super::issued::{Login, SCALER, ask, claim, everywhere, led, node};
 use super::logins::{Node, wall_ms};
 use super::{data_dir, group::members, http::get};
 
@@ -192,10 +192,10 @@ fn a_renewal_outlives_the_leader() -> TestResult {
     ];
     let login = Login::of(&led(&ports, &json!(words))?)?;
     let leads = |port: &u16| Ok::<_, Box<dyn std::error::Error>>(get(*port, "/leader")?.0 == 200);
+    // Known to each of them before its leader goes.
+    everywhere(&ports, &login, 200)?;
     let mut leader = None;
     for (id, port) in &group.http {
-        // Known to each of them before its leader goes.
-        assert_eq!(ask(*port, Some(&login), &json!(["PING"]))?.0, 200);
         if leads(port)? {
             leader = Some(*id);
         }
