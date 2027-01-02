@@ -234,6 +234,18 @@ machine's cores: since 10 Dec a node on its own defaults to a shard a CPU
    for its shards, so the member does not serve in between), and members started at once could share an epoch, so
    one skipped the other's rounds as its own (only rounds this member
    proposed in this process are skipped).
+5. **A member that leads serves, however late its metrics say that it
+   leads** (2 Jan 2027). A member's machine is promoted when it applies the
+   first entry of its term, if the member leads then. `OpenRaft` publishes
+   its metrics, which say so, once a round of its core; on a busy machine
+   the core can win the election, hear that the entry is committed and have
+   it applied within one round, and a lone voter can before the bridge has
+   the metrics at all. The older metrics were taken for "does not lead", so
+   the promotion was skipped and never tried again: a group with a leader
+   that refused every request until the next election. The bridge now waits
+   until the metrics say whether the member leads in that term. The core
+   does not wait for the bridge in between, so the wait ends with its next
+   round.
 
 ## Consequences
 

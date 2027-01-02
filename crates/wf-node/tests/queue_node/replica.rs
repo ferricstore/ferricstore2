@@ -117,9 +117,14 @@ pub(super) fn serving(nodes: &BTreeMap<u64, QueueNode>, probe: &str) -> TestResu
     let until = Instant::now() + Duration::from_secs(20);
     let led = served(nodes, probe, until)?;
     for (id, node) in nodes.iter().filter(|_| nodes.len() == MEMBERS.len()) {
-        while !matches!(state_of(node, probe), Ok(Term::Bin(_))) {
+        loop {
+            let seen = state_of(node, probe);
+            if matches!(seen, Ok(Term::Bin(_))) {
+                break;
+            }
             if Instant::now() > until {
-                return Err(format!("member {id} never got {probe}").into());
+                let members = standing(nodes);
+                return Err(format!("member {id} never got {probe}: {seen:?}, {members}").into());
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -148,14 +153,22 @@ fn served(nodes: &BTreeMap<u64, QueueNode>, probe: &str, until: Instant) -> Test
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let seen: Vec<_> = nodes
-        .iter()
-        .map(|(id, node)| (*id, node.poisoned(), node.lost(), node.measure().group))
-        .collect();
-    Err(format!(
-        "no member serves {probe}: (member, poisoned, lost, its group) {seen:?}, last refusal {refused:?}"
-    )
-    .into())
+    let members = standing(nodes);
+    Err(format!("no member serves {probe}: last refusal {refused:?}, {members}").into())
+}
+
+/// How each member stands, for a test that waited in vain: whether a lost
+/// round stopped it and which, and its place in its group.
+fn standing(nodes: &BTreeMap<u64, QueueNode>) -> String {
+    let of = |(id, node): (&u64, &QueueNode)| {
+        let group = node.measure().group;
+        format!(
+            "member {id}: stopped {} {:?}, {group:?}",
+            node.poisoned(),
+            node.lost()
+        )
+    };
+    nodes.iter().map(of).collect::<Vec<_>>().join("; ")
 }
 
 fn get(node: &QueueNode, id: &str) -> TestResult<Term> {

@@ -85,6 +85,9 @@ every member next to the voter sets).
   up-to-date voter. Handing it on at once lost the rounds its shards had
   already decided, which stops a member until it is restarted (ADR-018;
   found by `a_leader_demoted_under_writes_loses_no_round`).
+  Until then it is not made a voter again: it would lead on, and its shards
+  take nothing more in that term. The promotion is asked again until another
+  member leads, which makes it (2 Jan 2027).
 - **`CLUSTER.ROLE`** (`0x030B`) answers the role this member holds in its
   group's membership as it knows it, not the setting, so it says `voter`
   after a promotion; before the member is in the membership (a group not

@@ -10,8 +10,10 @@ use openraft::raft::responder::Responder;
 use openraft::{Instant, LogId, RaftMetrics, StoredMembership};
 
 use super::super::Config;
-use super::heard;
 use super::responder::{BatchCommit, GroupResponder, LaneTracker, SlotOutcome};
+use super::{heard, leads};
+
+use openraft::type_config::alias::VoteOf;
 
 type Moment = openraft::type_config::alias::InstantOf<Config>;
 
@@ -46,6 +48,29 @@ fn a_leader_proposes_while_a_quorum_heard_it_lately() {
     assert!(!heard(&metrics(&[1, 2], 1, None)));
     assert!(heard(&metrics(&[1], 1, None)));
     assert!(heard(&metrics(&group, 2, None)));
+}
+
+/// A member leads in the term its core is in. The vote in its metrics is the
+/// one its disk saved last, which at first is still the one it stood for
+/// election with, or that of the term before.
+#[test]
+fn a_leader_whose_disk_has_not_saved_its_last_vote_proposes() {
+    let mut leading = metrics(&[1, 2, 3], 1, Some(Duration::ZERO));
+    leading.current_term = 4;
+    for saved in [
+        VoteOf::<Config>::new_committed(4, 1),
+        VoteOf::<Config>::new(4, 1),
+        VoteOf::<Config>::new_committed(3, 2),
+    ] {
+        leading.vote = saved;
+        assert!(leads(&leading, 4), "{saved:?}");
+        assert!(!leads(&leading, 3), "{saved:?}");
+        assert!(!leads(&leading, 5), "{saved:?}");
+    }
+    let mut following = metrics(&[1, 2, 3], 2, None);
+    following.current_term = 4;
+    following.vote = VoteOf::<Config>::new_committed(4, 1);
+    assert!(!leads(&following, 4));
 }
 
 #[test]

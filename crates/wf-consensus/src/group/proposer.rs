@@ -194,13 +194,11 @@ pub(super) fn start(
     )
 }
 
-/// The leader this member is, in the term it leads, if it leads.
-fn leading(
-    metrics: &WatchReceiverOf<Config, RaftMetrics<Config>>,
-) -> Option<CommittedLeaderIdOf<Config>> {
-    let metrics = metrics.borrow_watched();
-    (metrics.current_leader == Some(metrics.id) && metrics.vote.committed)
-        .then(|| metrics.vote.leader_id.to_committed())
+/// Whether the member with `metrics` leads in `term`. The vote they hold is
+/// the last one its disk saved, which a leader just elected is ahead of: its
+/// first round was taken for lost then, and a lost round stops the node.
+fn leads(metrics: &RaftMetrics<Config>, term: u64) -> bool {
+    metrics.current_leader == Some(metrics.id) && metrics.current_term == term
 }
 
 /// Refusal wording matching `OpenRaft`'s `NotLeader` forward error.
@@ -231,11 +229,11 @@ async fn offer(
 ) -> OfferOutcome {
     let expected = CommittedLeaderIdOf::<Config>::new(term, ctx.id);
     loop {
-        if leading(&ctx.metrics) != Some(expected) {
+        if !leads(&ctx.metrics.borrow_watched(), term) {
             return OfferOutcome::Lost(not_leader_reason(&ctx.metrics));
         }
         quorum_heard(&mut ctx.metrics, until).await;
-        if leading(&ctx.metrics) != Some(expected) {
+        if !leads(&ctx.metrics.borrow_watched(), term) {
             return OfferOutcome::Lost(not_leader_reason(&ctx.metrics));
         }
         let batch = BatchCommit::new(proposals.len(), Arc::clone(&ctx.lanes));
