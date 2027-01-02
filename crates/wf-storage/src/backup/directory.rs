@@ -59,9 +59,14 @@ fn listed(path: &Path) -> Result<Option<Vec<u8>>, BackupError> {
 /// Every base in `directory`, oldest first.
 pub(super) fn bases(directory: &Path) -> Result<Vec<Base>, BackupError> {
     let directory = directory.join("bases");
+    read_bases(&directory, numbers(&directory, BASE)?)
+}
+
+/// The bases with `snapshots` in `directory`, without those deleted since.
+fn read_bases(directory: &Path, snapshots: Vec<u64>) -> Result<Vec<Base>, BackupError> {
     let mut found = Vec::new();
-    for snapshot in numbers(&directory, BASE)? {
-        let path = numbered(&directory, snapshot, BASE);
+    for snapshot in snapshots {
+        let path = numbered(directory, snapshot, BASE);
         let Some(bytes) = listed(&path)? else {
             continue;
         };
@@ -114,12 +119,13 @@ pub(super) fn held(
     directory: &Path,
     read: impl Fn(&Path) -> Result<Log, BackupError>,
 ) -> Result<(Vec<Base>, Log), BackupError> {
-    let listed = directory.join("bases");
+    let bases = directory.join("bases");
     loop {
-        let mut found = bases(directory)?;
-        let none = found.is_empty();
+        let snapshots = numbers(&bases, BASE)?;
+        let none = snapshots.is_empty();
+        let mut found = read_bases(&bases, snapshots)?;
         let log = read(directory)?;
-        found.retain(|base| numbered(&listed, base.snapshot, BASE).exists());
+        found.retain(|base| numbered(&bases, base.snapshot, BASE).exists());
         if none || !found.is_empty() {
             return Ok((found, log));
         }

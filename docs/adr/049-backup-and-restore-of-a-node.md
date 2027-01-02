@@ -233,7 +233,8 @@ On 22 Dec 2026, macOS (Apple M4 Max), Rust 1.99.0. Linux is the gate's.
   base it had listed gone, it said that the backup held no whole base yet, though
   there were newer ones. Now a base that is gone by the time the log was read is
   left out, and when all are, it starts again (`directory.rs`, `held`; 2 Jan 2027,
-  seen once on a disk in memory).
+  seen once on a disk in memory). A backup holds no base only if none was listed:
+  all that were may be gone before the first of them is read.
 - **Killed at any point.** `backup::killed` kills a node five times while it
   copies its log every 2 ms and takes one base after another. Each time the
   backup restores to a node with every Flow acknowledged by the moment it names,
