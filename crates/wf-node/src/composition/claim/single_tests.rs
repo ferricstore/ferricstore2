@@ -6,7 +6,7 @@
 mod suite {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::mpsc;
+    use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
     use wf_application::commands::flow::{self, FlowService, Term};
@@ -16,6 +16,8 @@ mod suite {
     };
 
     use super::super::super::{QueueNode, QueueNodeConfig};
+    use super::super::round::ShardSet;
+    use super::super::{Blocking, ClaimPlan, ClaimRun, attempt, start_packed_routed};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
     static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -202,6 +204,54 @@ mod suite {
             claimed.items.first().map(|i| i.id.slice(&claimed.data)),
             Some(b"arrived".as_slice())
         );
+        Ok(())
+    }
+
+    /// A claim asks which shards have work before it reads how often work
+    /// came. What came between the two is in neither: nobody would wake it.
+    #[test]
+    fn a_claim_told_of_no_shard_looks_again_before_it_waits() -> TestResult {
+        let dir = TempDir::new("between")?;
+        let config = QueueNodeConfig {
+            shards: 4,
+            schedule_poll: None,
+            ..QueueNodeConfig::default()
+        };
+        let node = QueueNode::open(&dir.0, config)?;
+        let router = node.router.as_ref().ok_or("missing router")?;
+        let request = claim_req("jobs", None, 1, Some(0));
+        let before = router.holders(&request, None);
+        assert_eq!(before, []);
+        create_one(&node, "jobs", "first", None, 0)?;
+        create_one(&node, "jobs", "second", None, 0)?;
+        let plan = ClaimPlan {
+            partitions: None,
+            holders: before.clone(),
+            shares: None,
+        };
+        let packed = call_sync(|reply| {
+            start_packed_routed(router, request.clone(), plan, None, None, reply);
+        })??;
+        assert_eq!(packed.len(), 1);
+        let run = |reply| ClaimRun {
+            router: Arc::downgrade(router),
+            request: Arc::new(request),
+            partitions: None,
+            blocking: Blocking::Forever,
+            reply,
+            claimed: Vec::new(),
+            failure: None,
+            unknown: false,
+            epoch: 0,
+            rounds: 0,
+            exhausted: ShardSet::default(),
+            timed: ShardSet::default(),
+            due: None,
+            credits: None,
+            woken: None,
+        };
+        let claimed = call_sync(|reply| attempt(router, Box::new(run(reply)), Some(before)))??;
+        assert_eq!(claimed.len(), 1);
         Ok(())
     }
 

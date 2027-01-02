@@ -64,8 +64,9 @@ impl Fixture {
         take_log(&self.log)
     }
 
-    pub(super) fn has_untold(&self) -> bool {
-        self.board.has_untold()
+    /// How many Flows that waiters which left knew of nobody was told of yet.
+    pub(super) fn untold(&self) -> usize {
+        self.board.untold()
     }
 
     pub(super) fn fire(&mut self, seconds: u64) -> Result<Vec<(usize, Wake)>, String> {

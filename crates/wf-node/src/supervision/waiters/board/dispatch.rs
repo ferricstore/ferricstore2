@@ -181,6 +181,7 @@ impl Board {
             self.tell_untold(&mut visits);
             self.fire_timers(now, wakes);
         }
+        self.look_if_many_untold(now, wakes);
     }
 
     fn fire_timers(&mut self, now: Instant, wakes: &mut Vec<PendingWake>) {

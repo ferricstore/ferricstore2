@@ -198,7 +198,7 @@ fn the_times_of_many_that_leave_are_handed_on_in_parts() -> Result<(), String> {
     }
     assert_eq!(fixture.fire(1)?.len(), 200);
     let mut parts = 1;
-    while fixture.has_untold() {
+    while fixture.untold() > 0 {
         assert_eq!(fixture.fire(1)?, []);
         parts += 1;
     }
@@ -206,6 +206,39 @@ fn the_times_of_many_that_leave_are_handed_on_in_parts() -> Result<(), String> {
     for id in 0..200 {
         let taker = [(1_200 + id, Wake::Arrived(told("a")))];
         assert_eq!(fixture.fire(5 + id as u64)?, taker);
+    }
+    Ok(())
+}
+
+/// Many workers leave at once, each with a Flow it knew of, beside far more that
+/// wait for other work. To find who can take each would be a search through all
+/// of these for each Flow, so those that stay look for themselves.
+#[test]
+fn when_many_leave_at_once_the_others_look_for_themselves() -> Result<(), String> {
+    for (leave, all_look) in [(1_000, false), (3_000, true)] {
+        let mut fixture = Fixture::new();
+        for id in 0..leave {
+            park_knowing(&mut fixture, id, (1, 5), "a");
+        }
+        for id in leave..leave + 20_000 {
+            fixture.park(id, |entry| entry.states = vec![b"review".to_vec()]);
+        }
+        let last = leave + 20_000;
+        fixture.park(last, |_| {});
+        let woken = fixture.fire(1)?;
+        assert_eq!(woken.len() > leave, all_look, "{leave}");
+        assert!(fixture.untold() <= 1_024, "{}", fixture.untold());
+        if all_look {
+            // In the order they parked in.
+            let order: Vec<_> = woken.iter().skip(leave).map(|(id, _)| *id).collect();
+            assert!(order.is_sorted() && order.last() == Some(&last));
+            continue;
+        }
+        for _ in 0..leave {
+            assert_eq!(fixture.fire(2)?, []);
+        }
+        assert_eq!(fixture.untold(), 0);
+        assert_eq!(fixture.fire(5)?, [(last, Wake::Arrived(told("a")))]);
     }
     Ok(())
 }

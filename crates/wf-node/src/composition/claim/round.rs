@@ -4,7 +4,9 @@
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use wf_application::commands::queue::{ClaimFlows, ClaimedFlow, PackedClaimedFlows, ServiceError};
+use wf_application::commands::queue::{
+    ClaimFlows, ClaimedFlow, PackedClaimedFlows, Partition, ServiceError,
+};
 
 use crate::supervision::shard::state::Peeked;
 use crate::supervision::waiters::Woken;
@@ -83,6 +85,19 @@ pub(super) fn to_ask(
         .map(|(index, _)| index)
         .filter(asked)
         .collect()
+}
+
+/// The shards that may hold Flows a claim can take, now that it has read the
+/// arrival epoch of its type: those it was `told` of before. When it was told of
+/// none it asks again. A Flow may have come between the two, which changed the
+/// epoch before the claim read it, and nobody would wake the claim for it.
+pub(super) fn holders(
+    router: &Router,
+    (request, partitions): (&ClaimFlows, Option<&[Partition]>),
+    told: Option<Vec<(usize, u64)>>,
+) -> Vec<(usize, u64)> {
+    told.filter(|holders| !holders.is_empty())
+        .unwrap_or_else(|| router.holders(request, partitions))
 }
 
 /// Notes what the shards that peeked told a claim, for [`to_ask`]. One with

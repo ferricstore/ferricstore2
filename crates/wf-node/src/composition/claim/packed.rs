@@ -23,7 +23,8 @@ use crate::supervision::waiters::{Parked, Wake, Woken};
 
 use super::super::router::{Router, WakeMask, first_round_shares};
 use super::round::{
-    Gather, ShardSet, answer, arrive, claimable, gather, next_shares, soonest, to_ask, told,
+    Gather, ShardSet, answer, arrive, claimable, gather, holders, next_shares, soonest, to_ask,
+    told,
 };
 use super::{Blocking, MAX_ROUNDS, packed_named, pass_on, start_windows};
 
@@ -71,8 +72,7 @@ fn attempt(
     run.exhausted = ShardSet::none_of(router.shards.len());
     run.timed = ShardSet::none_of(router.shards.len());
     start_windows(&mut run.request, None);
-    let holders =
-        initial.unwrap_or_else(|| router.holders(&run.request, run.partitions.as_deref()));
+    let holders = holders(router, (&run.request, run.partitions.as_deref()), initial);
     if holders.is_empty() {
         return settle(router, run);
     }

@@ -245,15 +245,36 @@ forever on that.
   is faster. It used to stop there, as the first shard had given nothing, and
   waited beside its Flow. The end of a lease could be missed the same way. Since
   0.2.12. Now what a shard says last is what counts (`claim/round.rs`, `told`).
-- How these three were found (2 Jan 2027). A test lets claims of every kind wait,
+- A claim told that no shard has work looks at the shards again before it waits
+  (2 Jan 2027). A claim asks which shards hold work, then reads how many Flows
+  arrived so far, and waits for the next arrival. A Flow that came in between was
+  in neither, and the claim waited beside it until another came or its
+  `block_ms` ran out. `complete_and_claim` had the widest gap: its completions
+  are sent between the two. Since 0.2.1. Now a claim that was told of no shard
+  asks once more after it read the count (`claim/round.rs`, `holders`). One that
+  was told of a shard tries that one, and asks the others before it waits.
+- How these four were found (2 Jan 2027). A test lets claims of every kind wait,
   has Flows arrive and workers be lost, and fails if a Flow is left beside a
   claim that can take it (`no_flow_waits_beside_a_claim_that_can_take_it`). It
   failed now and then on GitHub's machines. Of 76,800 cases, 6 left a Flow
   waiting. With the first fixed, 2 of 153,600 did. A build that writes down what
   each claim, shard and waiter does, with short leases and small random pauses,
-  then showed the other two. In that build, without the second and the third
+  then showed the second and the third. In that build, without these two
   fixed, 2 of 1,344 cases of 300 rounds left a Flow; with all three, none of
-  3,456 did.
+  3,456 did. The fourth came from the review of these fixes, by reading: its gap
+  is too short for the test to meet by chance. A test of its own opens it.
+- What a claim that leaves hands on is bounded (2 Jan 2027). Flows that no waiter
+  was found for yet are kept until the search goes on. When many claims leave at
+  once, as a listener stops, that list could grow with each of them. With more
+  than 1,024 on it, the claims that wait for those types look for themselves, in
+  the order they came, and the list is emptied (`MAX_LEFT_UNTOLD`). Each looks
+  once and waits again.
+- What a claim that takes over costs the others (2 Jan 2027). Each Flow taken over
+  from a lost worker passes its wake on. A claim that lists automatic partitions,
+  or has a clock of its own, only might take what it is woken for, so the
+  wake also goes to the next, and with K such claims M take-overs may cause up to
+  K x M looks. Wakes for a claim that has not looked yet are one look, so a burst
+  costs far less. Not limited further: it happens only as workers are lost.
 - A waiting claim asks every shard when its next Flow falls due (23 Dec). It
   used to ask only the shards it had not claimed from. A claim of one Flow asks
   one shard first; if that shard had none now, but one scheduled in a second,

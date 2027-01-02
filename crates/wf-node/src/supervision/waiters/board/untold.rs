@@ -4,9 +4,11 @@
 
 use std::time::Instant;
 
+use foldhash::HashSet;
+
 use super::super::model::{PartitionMatch, PartitionScope};
 use super::super::{Parked, Woken};
-use super::{Board, retime};
+use super::{Board, PendingWake, retime};
 
 /// Max waiters inspected while propagating a departing waiter's `due` timer
 /// that no arrival told of: whoever could take that Flow saw it too.
@@ -14,6 +16,9 @@ const DUE_PROPAGATE_SCAN: usize = 64;
 /// About how many waiters are looked at in one go to tell one of each Flow. The
 /// other Flows are told of in the next, once the thread did its other work.
 const MAX_VISITS: usize = 16_384;
+/// The most Flows left for the next go. To find who can take each of more would
+/// take longer than to have all the waiters for their types look again.
+const MAX_LEFT_UNTOLD: usize = 1_024;
 /// Shrink `untold` past this capacity once all is told.
 const MAX_IDLE_UNTOLD: usize = 4_096;
 
@@ -42,6 +47,11 @@ impl Board {
         !self.untold.is_empty()
     }
 
+    #[cfg(test)]
+    pub(in super::super) fn untold(&self) -> usize {
+        self.untold.len()
+    }
+
     /// Tells others of the Flows that waiters which left knew of, until it
     /// looked at about `visits` of them.
     pub(super) fn tell_untold(&mut self, visits: &mut usize) {
@@ -52,6 +62,33 @@ impl Board {
         }
         if self.untold.is_empty() && self.untold.capacity() > MAX_IDLE_UNTOLD {
             self.untold.shrink_to(0);
+        }
+    }
+
+    /// Has all that wait for the types of the untold Flows look for themselves, in
+    /// the order they parked in, when more are left than can be told of soon.
+    pub(super) fn look_if_many_untold(&mut self, now: Instant, wakes: &mut Vec<PendingWake>) {
+        if self.untold.len() <= MAX_LEFT_UNTOLD {
+            return;
+        }
+        let untold = std::mem::take(&mut self.untold);
+        let types = untold.iter().map(|(_, woken)| &woken.arrival.flow_type);
+        let types: HashSet<&Vec<u8>> = types.collect();
+        let waiting = self.slab.slots.iter().enumerate();
+        let mut waiting: Vec<(u64, usize)> = waiting
+            .filter_map(|(id, slot)| {
+                let entry = slot.as_ref().filter(|entry| entry.bucket.is_some())?;
+                types
+                    .contains(&entry.parked.flow_type)
+                    .then_some((entry.seq, id))
+            })
+            .collect();
+        waiting.sort_unstable();
+        for (_, id) in waiting {
+            if let Some(mut entry) = self.unlink(id, now) {
+                let wake = entry.parked.look_again();
+                wakes.push((entry.parked.resume, wake));
+            }
         }
     }
 
