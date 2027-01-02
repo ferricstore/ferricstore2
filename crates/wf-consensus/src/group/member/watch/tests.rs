@@ -6,11 +6,12 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use openraft::impls::Vote;
+use openraft::impls::leader_id_adv::LeaderId;
 use openraft::metrics::RaftServerMetrics;
 use openraft::type_config::TypeConfigExt;
 use openraft::type_config::alias::{VoteOf, WatchSenderOf};
 use openraft::type_config::async_runtime::watch::WatchSender;
-use openraft::{Membership, ServerState, StoredMembership};
+use openraft::{LogId, Membership, ServerState, StoredMembership};
 use tokio::sync::Notify;
 use wf_ports::consensus::log::{
     Applied, Captured, CommittedProposal, ReplicatedMachine, SnapshotSource,
@@ -201,7 +202,21 @@ fn what_a_member_sees_decides_what_its_machine_is_owed() -> TestResult {
     // Leading without a vote demotes the machine but keeps its term, so
     // the rounds its shards were deciding are still proposed.
     let s = committed2(5, 2, ServerState::Leader, &[1, 3])?;
-    assert_eq!(owes(&s, 5), (Due::Quiet, true, 5));
+    assert_eq!(owes(&s, 5), (Due::Quiet(5), true, 5));
+    // Looked at late, in term 7, that says nothing of the machine: it votes
+    // again since and leads.
+    assert_eq!(owes(&s, 7), (Due::Quiet(5), false, 7));
+    // Its disk may not have saved the vote of the term it leads in. What took
+    // its vote away is from that term: only its own leader changes what it is.
+    let mut s = committed2(4, 2, ServerState::Leader, &[1, 3])?;
+    let leader = LeaderId {
+        term: 5,
+        node_id: 2,
+    };
+    let members = s.membership_config.membership().clone();
+    s.membership_config = Arc::new(StoredMembership::new(Some(LogId::new(leader, 9)), members));
+    assert_eq!(owes(&s, 5), (Due::Quiet(5), true, 5));
+    assert_eq!(owes(&s, 6), (Due::Quiet(5), false, 6));
     // Shutdown demotes it regardless of its term.
     let s = committed2(3, 2, ServerState::Shutdown, all)?;
     assert_eq!(owes(&s, 9), (Due::Stopped, true, 0));

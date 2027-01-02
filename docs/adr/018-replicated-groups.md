@@ -258,8 +258,8 @@ machine's cores: since 10 Dec a node on its own defaults to a shard a CPU
    over, and demote only after the member had been elected again and the bridge
    had promoted the machine for the new term: again a leader that refused every
    request. The term and the machine now change together, under one lock
-   (`machine/leading.rs`, `Leading`), and a member that is to hand leadership on
-   names the term it means. Found by review;
+   (`machine/leading.rs`, `Leading`), and whoever has a machine follow names the
+   term it means, so one that leads in a later term leads on. Found by review;
    `a_machine_told_late_that_a_term_is_over_leads_in_the_next` opens the gap.
 
 ## Consequences

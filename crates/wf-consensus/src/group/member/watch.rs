@@ -59,16 +59,26 @@ fn is_voter(seen: &RaftServerMetrics<Config>, id: u64) -> bool {
 enum Due {
     /// The member leads as a voter: nothing.
     Nothing,
-    /// The member leads on without voting (ADR-020): the machine is demoted,
-    /// but its term stays, since a round a shard was deciding when the
-    /// demotion reached it is still this leader's to propose, and one
-    /// refused would stop the node.
-    Quiet,
+    /// The member leads on in this term without voting (ADR-020): the machine
+    /// is demoted unless it leads in a later one, but its term stays, since a
+    /// round a shard was deciding when the demotion reached it is still this
+    /// leader's to propose, and one refused would stop the node.
+    Quiet(u64),
     /// Every term up to this one is over for the member, and the machine is
     /// demoted if it was promoted in one of them.
     Over(u64),
     /// The member's core stopped: the machine is demoted whatever its term.
     Stopped,
+}
+
+/// The term in which the member leads without voting. Its vote may be an older
+/// one, the last that its disk saved. But it voted when it was elected, and a
+/// leader's membership is changed only by entries of its own, so the one that
+/// took its vote is from this term.
+fn quiet_in(seen: &RaftServerMetrics<Config>) -> u64 {
+    let changed = seen.membership_config.log_id().as_ref();
+    let changed = changed.map_or(0, |at| at.leader_id.term);
+    changed.max(seen.vote.leader_id.term)
 }
 
 /// What `seen` proves about member `id`'s machine.
@@ -85,7 +95,7 @@ fn due(seen: &RaftServerMetrics<Config>, id: u64) -> Due {
         return if is_voter(seen, id) {
             Due::Nothing
         } else {
-            Due::Quiet
+            Due::Quiet(quiet_in(seen))
         };
     }
     let vote = &seen.vote.leader_id;
@@ -103,7 +113,7 @@ fn due(seen: &RaftServerMetrics<Config>, id: u64) -> Due {
 fn demotes(leader_term: &AtomicU64, due: Due) -> bool {
     match due {
         Due::Nothing => false,
-        Due::Quiet => true,
+        Due::Quiet(term) => leader_term.load(Ordering::Acquire) <= term,
         Due::Over(up_to_term) => leader_term
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current != 0 && current <= up_to_term).then_some(0)
