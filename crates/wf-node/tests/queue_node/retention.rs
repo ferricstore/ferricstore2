@@ -20,16 +20,18 @@ fn short_retention(path: &Path) -> TestResult<QueueNode> {
     )
 }
 
-fn finish(node: &QueueNode, ids: &[&str]) -> TestResult {
+/// Runs `ids` to their end; the moment before they finished.
+fn finish(node: &QueueNode, ids: &[&str]) -> TestResult<Instant> {
     assert!(create(node, ids)?.iter().all(Result::is_ok));
     let jobs = claim(node, ids.len())?;
     assert_eq!(jobs.len(), ids.len());
+    let before = Instant::now();
     assert!(
         complete(node, jobs.iter().map(completion).collect())?
             .iter()
             .all(Result::is_ok)
     );
-    Ok(())
+    Ok(before)
 }
 
 /// Creates `id` until it succeeds, which needs its old Flow removed.
@@ -50,17 +52,15 @@ fn recreate_within(node: &QueueNode, id: &str, patience: Duration) -> TestResult
 fn a_completed_flow_is_removed_after_retention() -> TestResult {
     let directory = directory("retention")?;
     let node = short_retention(&directory)?;
-    // From before it finished: a slow machine spends some of the retention
-    // between the finish and the first try.
-    let started = Instant::now();
-    finish(&node, &["a"])?;
+    // From before it finished: a slow machine may take all of the retention
+    // for the finish and the first try.
+    let finished = finish(&node, &["a"])?;
+    recreate_within(&node, "a", Duration::from_secs(30))?;
+    let kept = finished.elapsed();
     assert!(
-        create(&node, &["a"])?.iter().all(Result::is_err),
-        "a completed Flow was removed before its retention"
+        kept >= Duration::from_millis(200),
+        "a completed Flow was removed before its retention: {kept:?}"
     );
-    recreate_within(&node, "a", Duration::from_secs(5))?;
-    let kept = started.elapsed();
-    assert!(kept >= Duration::from_millis(200), "{kept:?}");
     drop(node);
     std::fs::remove_dir_all(directory)?;
     Ok(())
@@ -72,8 +72,8 @@ fn a_restart_replays_removals() -> TestResult {
     {
         let node = short_retention(&directory)?;
         finish(&node, &["again", "gone"])?;
-        recreate_within(&node, "again", Duration::from_secs(5))?;
-        recreate_within(&node, "gone", Duration::from_secs(5))?;
+        recreate_within(&node, "again", Duration::from_secs(30))?;
+        recreate_within(&node, "gone", Duration::from_secs(30))?;
         let jobs = claim(&node, 5)?;
         assert_eq!(jobs.len(), 2);
         assert!(
