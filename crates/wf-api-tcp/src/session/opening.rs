@@ -21,9 +21,9 @@ const NOT_CAUGHT_UP: &str = "ERR this member has not reached its group since it 
      does not know the group's users; try again, or another member";
 
 /// How long a client that is turned away has to read why and hang up.
-const TELLING: Duration = Duration::from_secs(1);
+pub(super) const TELLING: Duration = Duration::from_secs(1);
 /// How much of what it sent is read meanwhile: its first requests.
-const READ_MEANWHILE: u64 = 64 * 1024;
+pub(super) const READ_MEANWHILE: u64 = 64 * 1024;
 
 /// Starts the connection of `client`, its address and its slot; once the
 /// node knows its users, when it does not yet. A client that needs TLS and

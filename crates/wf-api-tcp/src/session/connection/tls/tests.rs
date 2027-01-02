@@ -26,6 +26,7 @@ use super::super::super::{ClientRules, Connections, InFlight, ServerInfo, Tls};
 use super::run_tls;
 
 mod admit;
+mod goodbye;
 mod idle;
 mod no_reply;
 mod plain;

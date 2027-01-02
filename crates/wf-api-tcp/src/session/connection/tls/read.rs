@@ -36,7 +36,13 @@ pub(super) enum ReadStage {
         deadline: Option<TokioInstant>,
         large: bool,
     },
-    Eof,
+    /// No more requests are read. Once every answer is written the client
+    /// is told the end, and up to `unread` bytes of what it still sends are
+    /// dropped `until` it hangs up (ADR-071).
+    Eof {
+        unread: u64,
+        until: Option<TokioInstant>,
+    },
 }
 
 pub(super) enum ReadOutcome {
@@ -292,8 +298,8 @@ impl<S: DuplexStream> DuplexConn<S> {
                 deadline,
                 large,
             } => self.poll_body_stage((header, length, permits, deadline, large), cx),
-            ReadStage::Eof => {
-                self.stage = ReadStage::Eof;
+            eof @ ReadStage::Eof { .. } => {
+                self.stage = eof;
                 ReadOutcome::Pending
             }
         }

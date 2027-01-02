@@ -22,12 +22,14 @@ use crate::frame::Header;
 
 use super::super::budget::{ConnBudget, Permits};
 use super::super::dispatch::{Context, Negotiated};
+use super::super::opening::READ_MEANWHILE;
 use super::coalesce::try_dispatch_coalesced;
 use super::outbox;
 use super::reader::{BodyRef, FrameBuf, Login};
 use super::{FrameAction, Orders, ReplyTo, dispatch_frame, login};
 
 mod drive;
+mod goodbye;
 mod out;
 mod read;
 #[cfg(test)]
@@ -140,10 +142,13 @@ impl<S: DuplexStream> DuplexConn<S> {
     }
 
     fn enter_eof(&mut self) {
-        if matches!(self.stage, ReadStage::Eof) {
+        if matches!(self.stage, ReadStage::Eof { .. }) {
             return;
         }
-        self.stage = ReadStage::Eof;
+        self.stage = ReadStage::Eof {
+            unread: self.reads_on(),
+            until: None,
+        };
         if let Some(subscriptions) = self.context.subscriptions.take() {
             subscriptions.cancel_all();
         }
@@ -248,6 +253,11 @@ impl<S: DuplexStream> DuplexConn<S> {
             self.out.push(frame);
         }
         self.enter_eof();
+        // It was never let in.
+        self.stage = ReadStage::Eof {
+            unread: READ_MEANWHILE,
+            until: None,
+        };
     }
 
     fn poll_buffered_burst(&mut self, cx: &mut TaskContext<'_>) -> Option<Step> {
@@ -289,7 +299,7 @@ impl<S: DuplexStream> DuplexConn<S> {
             if self.poll_closed(cx) {
                 return Poll::Ready(Step::Exit);
             }
-            let drain_eof = matches!(self.stage, ReadStage::Eof);
+            let drain_eof = matches!(self.stage, ReadStage::Eof { .. });
             match self.out.poll_drive(
                 &mut self.stream,
                 &self.budget,
@@ -301,10 +311,10 @@ impl<S: DuplexStream> DuplexConn<S> {
                     self.budget.close();
                     return Poll::Ready(Step::Exit);
                 }
-                Poll::Ready(OutResult::Finished) => return Poll::Ready(Step::Exit),
+                Poll::Ready(OutResult::Finished) => return self.poll_goodbye(cx),
                 Poll::Pending => {}
             }
-            if matches!(self.stage, ReadStage::Eof) {
+            if drain_eof {
                 return Poll::Pending;
             }
             if let Some(done) = self.poll_read_step(cx) {

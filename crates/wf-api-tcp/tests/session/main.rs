@@ -33,6 +33,7 @@ mod complete_claim;
 mod connection_guards;
 mod connection_limits;
 mod flow;
+mod goodbye;
 mod handshake;
 mod lanes;
 mod negotiation;
