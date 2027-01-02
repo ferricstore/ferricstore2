@@ -6,7 +6,7 @@
 mod promote_tests;
 mod transfer;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use wf_application::commands::queue::ServiceError;
@@ -84,7 +84,7 @@ impl Countdown {
 /// limits that no Flow holds are looked for just before, and freed just after. A
 /// member demoted meanwhile does not lead: what its shards decided now would
 /// never be committed.
-fn promoted(router: Weak<Router>, role: Role, done: Applied) -> Applied {
+fn promoted(router: Weak<Router>, (role, turns): (Role, Turns), done: Applied) -> Applied {
     Box::new(move |outcome| {
         let (Ok(()), Some(router)) = (&outcome, router.upgrade()) else {
             return done(outcome);
@@ -94,20 +94,56 @@ fn promoted(router: Weak<Router>, role: Role, done: Applied) -> Applied {
             if free.workers.lead(|| role.lead()) {
                 release_all(&free, places);
             } else {
-                quiet(&Arc::downgrade(&free));
+                quiet(&Arc::downgrade(&free), &turns);
             }
             done(Ok(()));
         });
     })
 }
 
+/// How often the shards got ready to decide, and up to which of those times
+/// every one of them has heard since that it is over (ADR-020): a shard decides
+/// no round after that, and has handed on those it decided.
+#[derive(Clone, Default)]
+struct Turns(Arc<(AtomicU64, AtomicU64)>);
+
+impl Turns {
+    fn begin(&self) {
+        self.0.0.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The latest one.
+    fn now(&self) -> u64 {
+        self.0.0.load(Ordering::Acquire)
+    }
+
+    fn end(&self, turn: u64) {
+        self.0.1.fetch_max(turn, Ordering::AcqRel);
+    }
+
+    fn ended(&self) -> bool {
+        self.0.1.load(Ordering::Acquire) == self.now()
+    }
+}
+
 /// The node as its group's machine.
 pub(super) struct Replicas {
-    pub(super) router: Weak<Router>,
-    pub(super) role: Role,
+    router: Weak<Router>,
+    role: Role,
+    turns: Turns,
 }
 
 impl Replicas {
+    /// The node behind `router`, whose shards decide as `role` says.
+    pub(super) fn new(router: Weak<Router>, role: Role) -> Self {
+        let turns = Turns::default();
+        Self {
+            router,
+            role,
+            turns,
+        }
+    }
+
     /// Whether its shards decide client requests.
     pub(super) fn serves(&self) -> bool {
         self.role.serves()
@@ -117,21 +153,29 @@ impl Replicas {
     /// and go quiet, as on a demotion, and are not promoted again.
     pub(super) fn stop_serving(&self) {
         self.role.stop();
-        quiet(&self.router);
+        quiet(&self.router, &self.turns);
     }
 }
 
-/// Tells every shard to go quiet: it stops its timers and leases.
-fn quiet(router: &Weak<Router>) {
-    if let Some(router) = router.upgrade() {
-        for index in 0..router.shards.len() {
-            router.send(
-                index,
-                Request::Quiet {
-                    done: Box::new(drop),
-                },
-            );
+/// Tells every shard, whose role says that it decides nothing by now, to go
+/// quiet: it stops its timers and leases. The turn is over once all heard it.
+fn quiet(router: &Weak<Router>, turns: &Turns) {
+    let Some(router) = router.upgrade() else {
+        return;
+    };
+    let (turn, turns) = (turns.now(), turns.clone());
+    let heard = Box::new(move |heard: Result<(), _>| {
+        if heard.is_ok() {
+            turns.end(turn);
         }
+    });
+    let Some(countdown) = Countdown::new(router.shards.len(), heard) else {
+        return;
+    };
+    for index in 0..router.shards.len() {
+        let part = countdown.clone();
+        let done = Box::new(move |outcome| part.part(outcome));
+        router.send(index, Request::Quiet { done });
     }
 }
 
@@ -180,9 +224,10 @@ impl ReplicatedMachine for Replicas {
         // over: the search for places that no Flow holds needs shards that
         // decide nothing.
         self.demote();
+        self.turns.begin();
         self.role.promote();
         let weak = Weak::clone(&self.router);
-        let role = self.role.clone();
+        let leading = (self.role.clone(), self.turns.clone());
         let policies = Box::new(move |policies: Result<Vec<_>, ServiceError>| {
             let (Ok(policies), Some(router)) = (policies, weak.upgrade()) else {
                 return done(Err(machine_error("shard 0 did not hand over its policies")));
@@ -190,7 +235,7 @@ impl ReplicatedMachine for Replicas {
             // The node's own table, which no shard fills as it applies a policy.
             running::hold(&router.running, policies.iter());
             router.running.ahead.forget();
-            let promoted = promoted(weak, role, done);
+            let promoted = promoted(weak, leading, done);
             let Some(countdown) = Countdown::new(router.shards.len(), promoted) else {
                 return;
             };
@@ -230,8 +275,13 @@ impl ReplicatedMachine for Replicas {
             None => self.role.follow(),
         };
         if led {
-            quiet(&self.router);
+            quiet(&self.router, &self.turns);
         }
+    }
+
+    fn quiet(&self) -> bool {
+        // Without its router the node has no shards any more.
+        self.turns.ended() || self.router.strong_count() == 0
     }
 
     fn asked(&self, question: Vec<u8>, told: Told) {

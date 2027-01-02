@@ -9,7 +9,6 @@
 use std::any::Any;
 use std::collections::VecDeque;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use openraft::OptionalSend;
@@ -19,7 +18,7 @@ use openraft::raft::responder::Responder;
 use openraft::type_config::alias::LogIdOf;
 
 use super::super::Config;
-use super::{Committed, why};
+use super::{Committed, Handed, why};
 
 /// Classification of a single proposal's resolution inside [`BatchCommit`].
 #[derive(Clone, Debug)]
@@ -272,9 +271,25 @@ fn lane_mut(lanes: &mut Vec<LaneQueue>, lane: u16) -> Option<&mut LaneQueue> {
 #[derive(Default)]
 pub(super) struct LaneTracker {
     lanes: Mutex<Vec<LaneQueue>>,
+    /// Told of a round that was lost.
+    handed: Arc<Handed>,
 }
 
 impl LaneTracker {
+    /// The lanes of the rounds that `handed` counts.
+    pub(super) fn of(handed: Arc<Handed>) -> Self {
+        let lanes = Mutex::default();
+        Self { lanes, handed }
+    }
+
+    /// Takes what is ready on `queue`, and notes a round that was lost.
+    fn drain(&self, queue: &mut LaneQueue, ready: &mut ReadyBatch) {
+        queue.drain_ready(ready);
+        if queue.lost.is_some() {
+            self.handed.lose();
+        }
+    }
+
     /// Attaches an entire batch of `(lane, done, slot_index)` rounds under a
     /// single lock acquisition for `lanes` and one for `batch.slots`
     /// (`slot_index = None` for read-only rounds, `Some(idx)` for proposed
@@ -303,7 +318,7 @@ impl LaneTracker {
                 (Some(_), None, None) => Some(Err("the round was not offered".to_owned())),
             };
             queue.pending.push_back(LaneEntry { seq, done, outcome });
-            queue.drain_ready(&mut ready);
+            self.drain(queue, &mut ready);
         }
         drop(batch_slots);
         drop(lanes);
@@ -327,48 +342,8 @@ impl LaneTracker {
         } else if let Some(entry) = queue.pending.iter_mut().find(|entry| entry.seq == seq) {
             entry.outcome = Some(outcome);
         }
-        queue.drain_ready(&mut ready);
+        self.drain(queue, &mut ready);
         drop(lanes);
         ready.invoke();
-    }
-}
-
-/// How many lanes count their rounds apart; a lane past them shares a count.
-const COUNTED_LANES: usize = 64;
-
-/// One lane's count on its own cache line.
-#[derive(Default)]
-#[repr(align(128))]
-struct Lane(AtomicU64);
-
-/// The rounds with changes this start's proposer was handed (ADR-041).
-pub(in super::super) struct Handed {
-    lanes: [Lane; COUNTED_LANES],
-}
-
-impl Default for Handed {
-    fn default() -> Self {
-        Self {
-            lanes: std::array::from_fn(|_| Lane::default()),
-        }
-    }
-}
-
-impl Handed {
-    /// Counts a round with changes handed on on `lane`.
-    pub(in super::super) fn add(&self, lane: u16) {
-        if let Some(counted) = usize::from(lane)
-            .checked_rem(COUNTED_LANES)
-            .and_then(|index| self.lanes.get(index))
-        {
-            counted.0.fetch_add(1, Ordering::Release);
-        }
-    }
-
-    /// The rounds counted on every lane.
-    pub(in super::super) fn total(&self) -> u64 {
-        self.lanes.iter().fold(0, |total, counted| {
-            total.wrapping_add(counted.0.load(Ordering::Acquire))
-        })
     }
 }

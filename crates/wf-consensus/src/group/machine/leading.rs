@@ -1,5 +1,6 @@
 //! How a member comes to lead (ADR-018): once it applied the first entry of
-//! its term, its machine is promoted, if the member still leads then.
+//! its term, its machine is promoted, if the member still leads then. And when
+//! one that is to hand leadership on may (ADR-020).
 
 use std::io;
 use std::sync::atomic::Ordering;
@@ -102,5 +103,19 @@ impl Bridge {
             self.machine.demote();
         }
         Ok(())
+    }
+
+    /// Demotes the machine of a member that is to hand leadership on, and says
+    /// whether it may now (ADR-020): the machine decides nothing more, and
+    /// each round it decided is committed and applied. One still on its way,
+    /// however late, would be lost to the member that leads next, which stops
+    /// this node. Once a round was lost the node is stopped already, and the
+    /// group does not wait for it.
+    pub(in super::super) fn rests(&self) -> bool {
+        self.machine.demote();
+        // Asked first: no round is handed on once it is quiet.
+        self.machine.quiet()
+            && (self.handed.lost()
+                || self.handed.total() == self.own_applied.load(Ordering::Acquire))
     }
 }

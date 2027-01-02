@@ -232,6 +232,14 @@ pub trait ReplicatedMachine: Send + Sync {
     /// that has not ended is undone: its `done` is called, and it does not serve.
     fn demote(&self);
 
+    /// Whether the machine, demoted, decides nothing more: each round it
+    /// decided while it served was handed on. A member asks before it hands
+    /// leadership on (ADR-020), which a round that comes later is lost to. One
+    /// that decides nothing after [`Self::demote`] returns need not say.
+    fn quiet(&self) -> bool {
+        true
+    }
+
     /// Starts capturing the machine as it is now, every proposal handed to
     /// [`Self::apply`] included, and calls `done` with the capture, which
     /// writes it out ([`Capture::write_to`]); `false`, without calling

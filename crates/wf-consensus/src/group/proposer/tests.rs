@@ -75,7 +75,8 @@ fn a_leader_whose_disk_has_not_saved_its_last_vote_proposes() {
 
 #[test]
 fn group_responder_and_lane_tracker_preserve_fifo_and_fail_stop() {
-    let lanes = Arc::new(LaneTracker::default());
+    let handed = Arc::new(super::Handed::default());
+    let lanes = Arc::new(LaneTracker::of(Arc::clone(&handed)));
     let log: Arc<Mutex<Vec<(u16, u8, bool)>>> = Arc::new(Mutex::new(Vec::new()));
     let push = |lane: u16, tag: u8| -> super::Committed {
         let log = Arc::clone(&log);
@@ -130,7 +131,9 @@ fn group_responder_and_lane_tracker_preserve_fifo_and_fail_stop() {
         Some(&batch2),
         None,
     );
+    assert!(!handed.lost());
     drop(r_drop);
+    assert!(handed.lost(), "no round is waited for after that");
     assert_eq!(
         *log.lock().unwrap_or_else(PoisonError::into_inner),
         vec![

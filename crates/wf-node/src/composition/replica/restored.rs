@@ -91,10 +91,7 @@ pub(crate) fn settle(
     let Some(router) = node.router.as_ref() else {
         return Err(BackupError::Stopped);
     };
-    let machine = Replicas {
-        router: Arc::downgrade(router),
-        role: Role::follower(),
-    };
+    let machine = Replicas::new(Arc::downgrade(router), Role::follower());
     let unread = |error| unmade("the member's snapshot does not install", &error);
     let snapshots = GroupSnapshots::open(&restoring.data().join("group-snapshots"))
         .map_err(|error| unmade("the member's snapshot does not open", &error))?;

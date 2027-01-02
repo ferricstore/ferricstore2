@@ -4,6 +4,7 @@
 //! after the demotion, and losing it would stop the node.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -26,17 +27,33 @@ const WAIT: Duration = Duration::from_secs(30);
 
 type Outcome = Result<(), String>;
 
-/// A machine with one shard that is deciding a round when the member is
-/// demoted: it hands the round on right after.
+/// A machine with one shard that decides a round for as long as it serves, and
+/// hands it on when it is told to.
 struct Deciding {
     proposer: Arc<OnceLock<Proposer>>,
     serving: Mutex<bool>,
+    /// Whether the round is still to be handed on.
+    owes: AtomicBool,
     outcome: Sender<Outcome>,
 }
 
 impl Deciding {
     fn serves(&self) -> bool {
         *self.serving.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Its shard hands on the round it was deciding.
+    fn hand_on(&self) -> TestResult {
+        let outcome = self.outcome.clone();
+        self.proposer.get().ok_or("no proposer")?.propose(
+            0,
+            Some(b"decided before the demotion".to_vec()),
+            Box::new(move |result| {
+                let _sent = outcome.send(result);
+            }),
+        );
+        self.owes.store(false, Ordering::Release);
+        Ok(())
     }
 }
 
@@ -47,23 +64,16 @@ impl ReplicatedMachine for Deciding {
 
     fn promote(&self, done: Applied) {
         *self.serving.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.owes.store(true, Ordering::Release);
         done(Ok(()));
     }
 
     fn demote(&self) {
-        let served =
-            std::mem::take(&mut *self.serving.lock().unwrap_or_else(PoisonError::into_inner));
-        let Some(proposer) = self.proposer.get().filter(|_| served) else {
-            return;
-        };
-        let outcome = self.outcome.clone();
-        proposer.propose(
-            0,
-            Some(b"decided before the demotion".to_vec()),
-            Box::new(move |result| {
-                let _sent = outcome.send(result);
-            }),
-        );
+        *self.serving.lock().unwrap_or_else(PoisonError::into_inner) = false;
+    }
+
+    fn quiet(&self) -> bool {
+        !self.owes.load(Ordering::Acquire)
     }
 
     fn snapshot(&self, _done: Captured) -> bool {
@@ -120,6 +130,7 @@ fn three(root: &Root) -> TestResult<BTreeMap<u64, Started>> {
         let machine = Arc::new(Deciding {
             proposer: Arc::clone(&slot),
             serving: Mutex::new(false),
+            owes: AtomicBool::new(false),
             outcome,
         });
         let port = Arc::clone(&machine) as _;
@@ -179,22 +190,45 @@ fn until(what: &str, holds: impl Fn() -> bool) -> TestResult {
     Ok(())
 }
 
-/// The round a shard was deciding while its member was demoted commits:
-/// the member still leads, in the term the round was decided in.
-#[test]
-fn a_round_decided_before_a_demotion_and_handed_on_after_it_commits() -> TestResult {
+/// Demotes `leader`, the member `id`, and waits until it takes no more.
+fn demoted(leader: &Started, id: u64) -> TestResult {
+    change(leader, (id, Role::Replica))?;
+    until("the demoted leader takes no more", || {
+        !leader.machine.serves()
+    })
+}
+
+/// A round that a shard was deciding while its member was demoted, and hands
+/// on `late` after that, commits; another member leads then.
+fn commits(late: Duration) -> TestResult {
     let root = Root::new();
     let members = three(&root)?;
     let first = serving(&members, None)?;
     let leader = members.get(&first).ok_or("no leader")?;
-    change(leader, (first, Role::Replica))?;
-    assert_eq!(leader.outcomes.recv_timeout(WAIT)?, Ok(()));
+    demoted(leader, first)?;
+    std::thread::sleep(late);
+    leader.machine.hand_on()?;
+    leader.outcomes.recv_timeout(WAIT)??;
     // Leadership then goes to a voter.
     serving(&members, Some(first))?;
     for (_, started) in members {
         started.member.shutdown();
     }
     Ok(())
+}
+
+/// The round a shard was deciding while its member was demoted commits:
+/// the member still leads, in the term the round was decided in.
+#[test]
+fn a_round_decided_before_a_demotion_and_handed_on_after_it_commits() -> TestResult {
+    commits(Duration::ZERO)
+}
+
+/// So does one of a shard that got no processor for a while: no time is long
+/// enough to tell that none is still on its way.
+#[test]
+fn a_round_handed_on_long_after_a_demotion_commits() -> TestResult {
+    commits(Duration::from_secs(1))
 }
 
 /// A leader demoted and made a voter again at once, before it handed
@@ -205,10 +239,8 @@ fn a_leader_made_a_voter_again_at_once_leaves_a_member_that_serves() -> TestResu
     let members = three(&root)?;
     let first = serving(&members, None)?;
     let leader = members.get(&first).ok_or("no leader")?;
-    change(leader, (first, Role::Replica))?;
-    until("the demoted leader takes no more", || {
-        !leader.machine.serves()
-    })?;
+    demoted(leader, first)?;
+    leader.machine.hand_on()?;
     change(leader, (first, Role::Voter))?;
     until("a member serves", || {
         members.values().any(|started| started.machine.serves())

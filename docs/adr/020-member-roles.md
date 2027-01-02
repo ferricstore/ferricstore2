@@ -80,11 +80,17 @@ every member next to the voter sets).
   OpenRaft steps down only a leader removed from the membership; one kept
   as a learner leads on, so a demoted leader would stay a leader that does
   not vote. Its shards stop taking writes (`REROUTE`) as soon as it no
-  longer votes, it leads on until its demotion and every entry it appended
-  are committed, and 200 ms after that it hands leadership to the most
-  up-to-date voter. Handing it on at once lost the rounds its shards had
+  longer votes. It leads on until its demotion is committed, every shard has
+  answered that it decides nothing more, and every round they decided is
+  committed and applied. Then it hands leadership to the most up-to-date
+  voter. Handing it on sooner loses the rounds its shards had
   already decided, which stops a member until it is restarted (ADR-018;
   found by `a_leader_demoted_under_writes_loses_no_round`).
+  It used to wait until nothing had been appended for 200 ms, and took that as
+  the sign that no round was on its way. A busy machine can hold a round back
+  for longer: of 1,789 runs of that test on GitHub's machines, 60 lost one. Now
+  it counts them (`Bridge::rests`, `ReplicatedMachine::quiet`; 2 Jan 2027). A
+  member that lost a round already is stopped, and hands on without the count.
   Until then it is not made a voter again: it would lead on, and its shards
   take nothing more in that term. The promotion is asked again until another
   member leads, which makes it (2 Jan 2027).

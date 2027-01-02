@@ -124,10 +124,7 @@ fn write(
     for shard in 0..router.shards.len() {
         router.send(shard, Request::ForgetParts);
     }
-    let machine = Replicas {
-        router: Arc::downgrade(router),
-        role: Role::follower(),
-    };
+    let machine = Replicas::new(Arc::downgrade(router), Role::follower());
     let (told, captured) = mpsc::channel();
     machine.snapshot(Box::new(move |capture| {
         // Nobody waits only when the node stopped.

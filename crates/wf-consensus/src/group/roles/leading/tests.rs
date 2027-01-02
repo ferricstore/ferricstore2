@@ -94,25 +94,22 @@ fn one_with_room_that_is_behind_comes_after_one_that_holds_everything() {
     assert_eq!(pick_handover(&metrics, 1, None, room), Some(3));
 }
 
-/// A leader that hands on and is elected again itself served clients in
-/// between, so what they brought is to be committed first once more.
+/// A voter asked to take leadership has [`HAND_AGAIN`] to do so; the next one
+/// is asked after that, and at once when there was none to ask in between.
 #[test]
-fn a_leader_waits_again_for_its_last_rounds_in_a_new_term() -> std::io::Result<()> {
+fn a_leader_gives_a_voter_time_to_take_over_before_it_asks_again() -> std::io::Result<()> {
     let mut runtime = tokio::runtime::Builder::new_current_thread();
     let runtime = runtime.enable_time().start_paused(true).build()?;
     runtime.block_on(async {
         let mut handing = HandingOn::default();
-        assert_eq!(handing.now(1, Some(2)), None);
-        tokio::time::advance(SETTLED).await;
-        assert_eq!(handing.now(1, Some(2)), Some(2));
-        assert_eq!(handing.now(1, Some(3)), None, "it was just asked");
+        assert_eq!(handing.now(None), None, "it may not yet");
+        assert_eq!(handing.now(Some(2)), Some(2));
+        assert_eq!(handing.last_tried, Some(2));
+        assert_eq!(handing.now(Some(3)), None, "it was just asked");
         tokio::time::advance(HAND_AGAIN).await;
-        assert_eq!(handing.now(2, Some(3)), None, "in a new term");
-        tokio::time::advance(SETTLED).await;
-        assert_eq!(handing.now(2, None), None, "something came");
-        assert_eq!(handing.now(2, Some(3)), None);
-        tokio::time::advance(SETTLED).await;
-        assert_eq!(handing.now(2, Some(3)), Some(3));
+        assert_eq!(handing.now(Some(3)), Some(3));
+        assert_eq!(handing.now(None), None);
+        assert_eq!(handing.last_tried, None, "the next hand-off begins anew");
     });
     Ok(())
 }

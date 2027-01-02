@@ -12,9 +12,9 @@ use openraft::storage::RaftStateMachine;
 use openraft::type_config::async_runtime::watch::WatchReceiver;
 use openraft::{Instant as _, Raft, RaftMetrics};
 use tokio::time::Instant;
-use wf_ports::consensus::log::ReplicatedMachine;
 
 use super::super::Config;
+use super::super::machine::Bridge;
 use super::super::supplies::Supplies;
 use super::{Role, held};
 
@@ -34,10 +34,6 @@ const LOOK_STOPPING: Duration = Duration::from_millis(20);
 /// again.
 const HAND_AGAIN: Duration = Duration::from_millis(500);
 
-/// How long a leader without a vote waits, every entry committed, before it
-/// hands leadership on.
-const SETTLED: Duration = Duration::from_millis(200);
-
 /// A voter whose last heartbeat or replication acknowledgment is within this
 /// window is preferred ahead of silent peers during leadership handover.
 const RECENT_HEARTBEAT: Duration = Duration::from_secs(1);
@@ -49,16 +45,9 @@ pub(in super::super) fn holds_all(metrics: &RaftMetrics<Config>, voter: u64) -> 
     matched.copied().flatten() >= metrics.cluster_committed
 }
 
-/// When a leader that is to hand leadership on does.
+/// When a leader that is to hand leadership on asks a voter to take it.
 #[derive(Default)]
 struct HandingOn {
-    /// The term it led in when it last looked.
-    term: u64,
-    /// Since when every entry was committed in that term while it was to go:
-    /// a round its shards decided before they stopped taking writes may
-    /// still be on its way to the log, so it hands leadership on only once
-    /// nothing was appended for [`SETTLED`].
-    settled: Option<Instant>,
     /// When this member last handed leadership on, and which voter it asked,
     /// so each retry rotates past an unresponsive voter.
     handed: Option<Instant>,
@@ -66,19 +55,12 @@ struct HandingOn {
 }
 
 impl HandingOn {
-    /// The voter to hand leadership to now, when it is to go `to` one in
-    /// `term`.
-    fn now(&mut self, term: u64, to: Option<u64>) -> Option<u64> {
-        if self.term != term {
-            // Elected again, it may have taken requests in between.
-            (self.term, self.settled) = (term, None);
-        }
+    /// The voter to hand leadership to now, when it is to go `to` one.
+    fn now(&mut self, to: Option<u64>) -> Option<u64> {
         if to.is_none() {
             self.last_tried = None;
         }
-        self.settled = to.and(self.settled.or_else(|| Some(Instant::now())));
-        let due = self.settled.is_some_and(|at| at.elapsed() >= SETTLED)
-            && self.handed.is_none_or(|at| at.elapsed() >= HAND_AGAIN);
+        let due = self.handed.is_none_or(|at| at.elapsed() >= HAND_AGAIN);
         let to = to.filter(|_| due)?;
         (self.handed, self.last_tried) = (Some(Instant::now()), Some(to));
         Some(to)
@@ -117,48 +99,60 @@ fn pick_handover(
         .max_by_key(rank)
 }
 
-/// What a leader still owes its group: the listed members missing from
-/// the membership (empty while `stopping`), and the voter to hand leadership
-/// to when it leads without voting, is `stopping` (ADR-034) or `yields` to
-/// one with more room (ADR-060). `OpenRaft`
-/// steps down only a leader removed from the membership; one demoted, and so
-/// kept as a learner, would lead on, so it hands leadership to the most
-/// up-to-date responsive voter once its demotion is committed and so is every
-/// entry it appended (its machine stopped taking writes when it was demoted,
-/// so a round it decided is not lost). Nothing while member `own` does not
-/// lead.
+/// What a leader still owes its group; nothing while the member does not lead.
+#[derive(Default)]
+struct Owed {
+    /// The listed members missing from the membership. None while the leader
+    /// is to go: whichever member leads next adds them.
+    missing: Vec<u64>,
+    /// Whether it is to hand leadership on: it leads without voting, is
+    /// stopping (ADR-034) or yields to a member with more room (ADR-060).
+    goes: bool,
+    /// The voter to hand leadership to, once it may.
+    to: Option<u64>,
+}
+
+/// What member `own` owes its group as `raft`'s metrics say, when it is to go
+/// anyway (`leaves`) or not. `OpenRaft` steps down only a leader removed from
+/// the membership; one demoted, and so kept as a learner, would lead on, so it
+/// hands leadership to the most up-to-date responsive voter, once its demotion
+/// is committed and all its log is applied: its machine was promoted then, if
+/// it is at all in this term.
 fn owed<SM>(
     raft: &Raft<Config, SM>,
     listed: &BTreeSet<u64>,
-    (own, stopping, yields): (u64, bool, bool),
+    (own, leaves): (u64, bool),
     last_tried: Option<u64>,
     supplies: &Supplies,
-) -> (Vec<u64>, Option<u64>)
+) -> Owed
 where
     SM: RaftStateMachine<Config>,
 {
     let metrics = raft.metrics();
     let metrics = metrics.borrow_watched();
     if metrics.current_leader != Some(own) {
-        return (Vec::new(), None);
+        return Owed::default();
     }
-    let membership = metrics.membership_config.membership();
-    let missing = if stopping {
-        Vec::new()
-    } else {
-        listed
-            .iter()
-            .copied()
-            .filter(|member| membership.get_node(member).is_none())
-            .collect()
-    };
-    let committed = metrics.committed_membership_config == metrics.membership_config
-        && metrics.cluster_committed.map(|log_id| log_id.index) == metrics.last_log_index;
-    let goes = stopping || yields || held(&metrics, own) != Some(Role::Voter);
-    let hand_to = (committed && goes)
+    if !leaves && held(&metrics, own) == Some(Role::Voter) {
+        let membership = metrics.membership_config.membership();
+        let listed = listed.iter().copied();
+        return Owed {
+            missing: listed
+                .filter(|member| membership.get_node(member).is_none())
+                .collect(),
+            ..Owed::default()
+        };
+    }
+    let applied = metrics.committed_membership_config == metrics.membership_config
+        && metrics.last_applied.map(|log_id| log_id.index) == metrics.last_log_index;
+    let to = applied
         .then(|| pick_handover(&metrics, own, last_tried, |voter| supplies.has_room(voter)))
         .flatten();
-    (missing, hand_to)
+    Owed {
+        missing: Vec::new(),
+        goes: true,
+        to,
+    }
 }
 
 /// The term in which a leader whose disk stays short stopped taking requests:
@@ -169,13 +163,8 @@ struct Yielding(Option<u64>);
 
 impl Yielding {
     /// Whether member `own` hands leadership on for its disk, as `supplies`
-    /// says; its `machine` takes no more requests from when it first does.
-    fn now<SM>(
-        &mut self,
-        raft: &Raft<Config, SM>,
-        own: u64,
-        (supplies, machine): (&Supplies, &dyn ReplicatedMachine),
-    ) -> bool
+    /// says.
+    fn now<SM>(&mut self, raft: &Raft<Config, SM>, own: u64, supplies: &Supplies) -> bool
     where
         SM: RaftStateMachine<Config>,
     {
@@ -193,22 +182,23 @@ impl Yielding {
                  member's is not"
             );
             self.0 = Some(term);
-            machine.demote();
         }
         self.0 == Some(term)
     }
 }
 
 /// While member `own` leads, adds every member of `listed` missing from
-/// the membership as a learner (skipped once `stopping`), and hands
-/// leadership on when it leads without voting, once it is `stopping`, or
-/// when its disk stays short, as `supplies` says ([`owed`]). Looks every [`LOOK_EVERY`], every [`LOOK_STOPPING`] once
+/// the membership as a learner, and hands leadership on when it leads without
+/// voting, once it is `stopping`, or when its disk stays short, as `supplies`
+/// says ([`owed`]). `bridge`'s machine decides nothing more from when it is to
+/// go, and it goes once every round decided until then is committed
+/// ([`Bridge::rests`]). Looks every [`LOOK_EVERY`], every [`LOOK_STOPPING`] once
 /// stopping; returns once `raft` stops.
 pub(in super::super) async fn keep<SM>(
     raft: Raft<Config, SM>,
     listed: BTreeSet<u64>,
     (own, stopping): (u64, Arc<AtomicBool>),
-    (supplies, machine): (Arc<Supplies>, Arc<dyn ReplicatedMachine>),
+    (supplies, bridge): (Arc<Supplies>, Bridge),
 ) where
     SM: RaftStateMachine<Config>,
 {
@@ -217,26 +207,20 @@ pub(in super::super) async fn keep<SM>(
     loop {
         let stops = stopping.load(Ordering::Acquire);
         tokio::time::sleep(if stops { LOOK_STOPPING } else { LOOK_EVERY }).await;
-        let term = {
-            let metrics = raft.metrics();
-            let metrics = metrics.borrow_watched();
-            if metrics.running_state.is_err() {
-                return;
-            }
-            metrics.current_term
-        };
-        let yields = yielding.now(&raft, own, (&supplies, &*machine));
-        let goes = (own, stops, yields);
-        let (missing, hand_to) = owed(&raft, &listed, goes, handing.last_tried, &supplies);
-        if !stops {
-            for member in missing {
-                // Refused while a change is still being committed, or before
-                // this leader committed an entry of its own term: looked at
-                // again.
-                let _added = raft.add_learner(member, (), false).await;
-            }
+        if raft.metrics().borrow_watched().running_state.is_err() {
+            return;
         }
-        if let Some(to) = handing.now(term, hand_to)
+        let leaves = yielding.now(&raft, own, &supplies) || stops;
+        let owed = owed(&raft, &listed, (own, leaves), handing.last_tried, &supplies);
+        for member in owed.missing {
+            // Refused while a change is still being committed, or before
+            // this leader committed an entry of its own term: looked at
+            // again.
+            let _added = raft.add_learner(member, (), false).await;
+        }
+        // Asked from the first look on, which stops the machine.
+        let rests = owed.goes && bridge.rests();
+        if let Some(to) = handing.now(owed.to.filter(|_| rests))
             && raft.trigger().transfer_leader(to).await.is_err()
         {
             return;

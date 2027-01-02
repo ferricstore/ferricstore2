@@ -19,6 +19,7 @@
 //! proposer waits for the group's answer before the next batch so leader WAL
 //! writes pipeline cleanly with in-flight follower replication.
 
+mod handed;
 mod responder;
 #[cfg(test)]
 mod tests;
@@ -38,8 +39,8 @@ use tokio::sync::mpsc;
 use super::machine::{Bridge, wrap};
 use super::{Config, Proposal};
 
+pub(super) use handed::Handed;
 pub use responder::GroupResponder;
-pub(super) use responder::Handed;
 use responder::{BatchCommit, LaneTracker, SlotOutcome};
 
 /// How recently a quorum must have acknowledged this leader for it to
@@ -183,6 +184,7 @@ pub(super) fn start(
     leader_term: Arc<AtomicU64>,
 ) -> (Proposer, impl Future<Output = ()> + Send + 'static) {
     let (rounds, queue) = mpsc::unbounded_channel();
+    let lanes = Arc::new(LaneTracker::of(Arc::clone(&handed)));
     (
         Proposer {
             epoch,
@@ -190,7 +192,7 @@ pub(super) fn start(
             handed,
             leader_term,
         },
-        run(raft, id, queue),
+        run(raft, id, queue, lanes),
     )
 }
 
@@ -341,12 +343,17 @@ async fn process_burst(
     flush_batch(ctx, kind, proposals, slots).await;
 }
 
-async fn run(raft: Raft<Config, Bridge>, id: u64, mut queue: mpsc::UnboundedReceiver<Round>) {
+async fn run(
+    raft: Raft<Config, Bridge>,
+    id: u64,
+    mut queue: mpsc::UnboundedReceiver<Round>,
+    lanes: Arc<LaneTracker>,
+) {
     let mut ctx = Context {
         metrics: raft.metrics(),
         raft,
         id,
-        lanes: Arc::new(LaneTracker::default()),
+        lanes,
     };
     let mut rounds = Vec::with_capacity(64);
     let mut proposals = Vec::with_capacity(64);

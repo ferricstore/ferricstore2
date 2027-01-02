@@ -677,7 +677,8 @@ From `crates/wf-consensus/src` at `ca98d9ba`, and `crates/wf-node/src`:
 - **Waits on the standard clock.** `roles::change` and `roles::asked` try
   a change refused for now again for up to `TRY_FOR` (5 s), and
   `roles::keep` hands leadership on once every entry was committed for
-  `SETTLED` (200 ms) and asks again after `HAND_AGAIN` (500 ms), all
+  `SETTLED` (200 ms; gone since 2 Jan 2027, ADR-020) and asks again after
+  `HAND_AGAIN` (500 ms), all
   measured with `std::time::Instant`; so are `reads::read_point`'s `LEADER`
   (5 s) and the peer server's warning. Their sleeps are Tokio's. On a
   paused clock the sleeps move group time and the standard clock hardly

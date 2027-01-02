@@ -90,8 +90,7 @@ fn a_role_change_asked_of_a_member_cut_off_is_refused_in_group_time() -> TestRes
 }
 
 /// A leader that stops hands leadership to another voter once every round
-/// it decided is committed and nothing was appended for 200 ms of group
-/// time (ADR-034).
+/// it decided is committed (ADR-034).
 #[test]
 #[cfg_attr(
     not(tokio_unstable),

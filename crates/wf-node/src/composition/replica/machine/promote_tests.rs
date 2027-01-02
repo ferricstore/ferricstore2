@@ -5,7 +5,7 @@
 #[cfg(test)]
 mod suite {
     use std::sync::{Arc, mpsc};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use wf_application::commands::flow::{self, FlowCommand, Term};
     use wf_application::commands::queue::ClaimFlows;
@@ -85,10 +85,7 @@ mod suite {
             },
         )?;
         let router = node.router.as_ref().ok_or("running node router")?;
-        let member = Replicas {
-            router: Arc::downgrade(router),
-            role: Role::follower(),
-        };
+        let member = Replicas::new(Arc::downgrade(router), Role::follower());
         let one = map("limits", map("running", map("limit", Term::Int(1))));
         set(router, one)?;
         lead(&member)?;
@@ -125,10 +122,7 @@ mod suite {
         };
         let node = QueueNode::open(&path, config)?;
         let router = node.router.as_ref().ok_or("running node router")?;
-        let member = Replicas {
-            router: Arc::downgrade(router),
-            role: Role::follower(),
-        };
+        let member = Replicas::new(Arc::downgrade(router), Role::follower());
         lead(&member)?;
         for worker in ["w1", "w2"] {
             let options = vec![
@@ -163,10 +157,7 @@ mod suite {
         };
         let node = QueueNode::open(&path, config)?;
         let router = node.router.as_ref().ok_or("running node router")?;
-        let member = Replicas {
-            router: Arc::downgrade(router),
-            role: Role::follower(),
-        };
+        let member = Replicas::new(Arc::downgrade(router), Role::follower());
         // Shard 0 waits here, so the promotion cannot end before the demotion.
         let (open, gate) = mpsc::channel::<()>();
         let done = Box::new(move |_oldest| {
@@ -186,6 +177,49 @@ mod suite {
         assert!(member.serves(), "it leads again later");
         member.demote();
         assert!(!member.serves());
+        drop(node);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    /// A shard that gets no processor for a while may still decide the round
+    /// it is at, so a node that was told to follow, or that it is to stop, says
+    /// that it is quiet only once every shard heard it (ADR-020).
+    #[test]
+    fn a_member_is_quiet_once_every_shard_heard_that_it_follows() -> TestResult {
+        let path = std::env::temp_dir().join(format!("wf-quiet-{}", std::process::id()));
+        let config = QueueNodeConfig {
+            shards: 2,
+            schedule_poll: None,
+            ..QueueNodeConfig::default()
+        };
+        let node = QueueNode::open(&path, config)?;
+        let router = node.router.as_ref().ok_or("running node router")?;
+        let member = Replicas::new(Arc::downgrade(router), Role::follower());
+        assert!(member.quiet(), "it never led");
+        for stops in [false, true] {
+            lead(&member)?;
+            assert!(!member.quiet(), "its shards decide");
+            // Shard 1 is at a round when the member is told.
+            let (open, gate) = mpsc::channel::<()>();
+            let done = Box::new(move |_oldest| {
+                let _opened = gate.recv_timeout(WAIT);
+            });
+            router.send(1, Request::OldestDue { done });
+            if stops {
+                member.stop_serving();
+            } else {
+                member.demote();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!member.quiet(), "shard 1 has not heard it");
+            open.send(())?;
+            let until = Instant::now() + WAIT;
+            while !member.quiet() {
+                assert!(Instant::now() < until, "it never is");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
         drop(node);
         std::fs::remove_dir_all(path)?;
         Ok(())

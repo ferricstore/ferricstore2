@@ -240,7 +240,7 @@ impl<T: Transport> Member<T> {
                 raft.clone(),
                 peers.keys().copied().collect(),
                 (id, Arc::clone(&stepping)),
-                (Arc::clone(&supplies), Arc::clone(&machine)),
+                (Arc::clone(&supplies), bridge.clone()),
             )),
             runtime.spawn(snapshots::snapshots(
                 (raft.clone(), bridge),

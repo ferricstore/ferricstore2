@@ -226,10 +226,10 @@ impl QueueNode {
         )?;
         // The group may have users this member has not heard of (ADR-063).
         started.router.access.users.expect_more();
-        let machine = Arc::new(machine::Replicas {
-            router: Arc::downgrade(&started.router),
-            role: role.clone(),
-        });
+        let machine = Arc::new(machine::Replicas::new(
+            Arc::downgrade(&started.router),
+            role.clone(),
+        ));
         let replicas = Arc::clone(&machine);
         let id = replica.id;
         let member = parts::member(replica, &started.router.pressure, (backlog, role));

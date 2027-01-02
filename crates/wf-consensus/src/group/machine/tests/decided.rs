@@ -49,6 +49,28 @@ fn a_machine_holding_a_round_not_applied_is_not_captured() -> TestResult {
     Ok(())
 }
 
+/// A leader that is to hand leadership on waits for every round its machine
+/// decided, however long one takes, since one that comes later is lost
+/// (ADR-020). Once a round was lost it waits for none: the node is stopped.
+#[test]
+fn leadership_is_handed_on_once_every_round_decided_is_applied() -> TestResult {
+    let (bridge, _machine) = bridge(false)?;
+    assert!(bridge.rests(), "it decided nothing");
+    bridge.handed().add(3);
+    bridge.handed().add(4);
+    assert!(!bridge.rests());
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    runtime.block_on(bridge.take(own(4), &mut Vec::new()))?;
+    assert!(!bridge.rests(), "the second is on its way");
+    runtime.block_on(bridge.take(own(5), &mut Vec::new()))?;
+    assert!(bridge.rests());
+    bridge.handed().add(3);
+    assert!(!bridge.rests());
+    bridge.handed().lose();
+    assert!(bridge.rests(), "nobody waits for a node that is stopped");
+    Ok(())
+}
+
 /// A bridge that applied up to 8, its machine captured there.
 fn captured_at_8(bridge: &Bridge) -> TestResult<Capture> {
     let store = bridge.store();

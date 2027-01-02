@@ -6,6 +6,8 @@ a clean stop as the one gap, and the user said "Yes let's go". No
 independent review is claimed. Amended by
 [ADR-060](060-every-member-of-a-group-counts.md) (29 Dec 2026): a leader
 whose disk stays short hands leadership on as one that stops does.
+Amended on 2 Jan 2027: a leader counts the rounds that are on their way to the
+log, where it used to wait 200 ms for them (decision 2.2 and the measurements).
 
 ## Context
 
@@ -54,10 +56,9 @@ same call, so it had been falling back the same way since it was built.
      it stops.
   2. The group member (`Member::hand_over`) marks itself stopping.
      `roles::keep`, the task that already hands a demoted leader's
-     leadership on, then looks every 20 ms. Once every entry this member
-     appended has been committed for 200 ms (ADR-020's guard against a
-     round still on its way to the log), it hands leadership to the most
-     up-to-date other voter.
+     leadership on, then looks every 20 ms. Once every shard answered that it
+     decides nothing more, and every round they decided is committed and applied
+     (ADR-020), it hands leadership to the most up-to-date other voter.
   3. It returns the new leader once another member leads, or `None` after
      `wait` (the shutdown grace). A follower returns its leader at once,
      and a lone node returns `None`.
@@ -67,24 +68,29 @@ same call, so it had been falling back the same way since it was built.
 
 Measured after (the same five runs): leadership moved in 280–292 ms, and
 the new leader took its first write 289–301 ms after the stop began,
-against 1.53–1.84 s before, about 5 times sooner. The 200 ms guard is most
-of what remains.
+against 1.53–1.84 s before, about 5 times sooner. Most of that was a guard of
+200 ms with nothing appended, which stood for "no round is on its way". Since
+2 Jan 2027 the rounds are counted: over six runs leadership moved in 70–156 ms,
+and the new leader took its first write after 90–169 ms.
 
 ## Alternatives
 
-- **Hand on at once, without the 200 ms guard.** A round decided just
+- **Hand on at once.** A round decided just
   before the stop could then reach the log after the hand-off, be
-  refused, and stop the node with a lost round. Not worth 200 ms.
+  refused, and stop the node with a lost round.
+- **Wait until nothing was appended for a while** (200 ms, until 2 Jan 2027).
+  Too long as a rule, and too short on a busy machine, where a round was held
+  back for longer and lost (ADR-020).
 - **Elixir's way, no hand-off.** Every rolling restart would then pay an
   election per leader.
 
 ## Consequences
 
-- A rolling restart moves each leader in about 0.3 s, without an
+- A rolling restart moves each leader in 0.1 to 0.2 s, without an
   election timeout. Clients see `reroute` meanwhile, which the SDKs
   follow.
 - A replica-demoted leader (ADR-020) now hands on with the same RPC: about
-  one round trip after its guard, rather than an election timeout.
+  one round trip after its last round, rather than an election timeout.
 - A stopping member whose target does not take over keeps asking every
   500 ms until the grace ends. `OpenRaft` itself steps it down after an
   election timeout.
