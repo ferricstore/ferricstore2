@@ -164,8 +164,7 @@ fn change(asked: &Started, (member, role): (u64, Role)) -> TestResult {
             let _sent = sender.send(outcome);
         }),
     );
-    assert_eq!(changed.recv_timeout(WAIT)?, Ok(()), "{role:?}");
-    Ok(())
+    Ok(changed.recv_timeout(WAIT)??)
 }
 
 /// Waits until `holds`, which `what` says in words.

@@ -246,6 +246,12 @@ machine's cores: since 10 Dec a node on its own defaults to a shard a CPU
    until the metrics say whether the member leads in that term. The core
    does not wait for the bridge in between, so the wait ends with its next
    round.
+   The vote in the metrics lags further: it is the last one the disk saved,
+   while the leader and the term are those the core is in. The proposer
+   asked for a saved vote, so a leader that served before its own was saved
+   called its first round lost, and a lost round stops the node. It asks for
+   the leader and the term now. Under load, a lone voter did this in 17 of
+   3,900 runs of the election tests.
 
 ## Consequences
 
