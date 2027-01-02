@@ -31,7 +31,14 @@ impl Node {
             .args(["--port", "0", "--shards", "2"])
             .args(["--http-enabled", "true", "--http-port", "0"])
             .args(["--archive-url", "s3://my-flows/examples"])
-            .args(["--archive-classes", "audit", "--archive-max-wait-ms", "10"])
+            // A Flow packed on its way to disk would be in a second pack too
+            // (ADR-068, decision 7), and the page shows one.
+            .args([
+                "--archive-classes",
+                "audit",
+                "--archive-max-wait-ms",
+                "2000",
+            ])
             .env("AWS_ENDPOINT_URL", bucket)
             .env("AWS_ALLOW_HTTP", "true")
             .env("AWS_REGION", "eu-central-1")
