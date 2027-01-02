@@ -225,10 +225,12 @@ fn a_flow_that_cannot_be_read_stays_and_the_others_go() -> TestResult {
     waiting(&path, &store, &["a", "damaged", "z"])?;
     damage(&path, b"damaged")?;
     let node = at_once(&path, &store)?;
+    // The Flows of a pack go once it is stored, so for a moment they are in it
+    // and wait too.
     let told = until(&node, |told| {
-        Ok(count(told, "audit", "flows")? == 2 && count(told, "audit", "unreadable")? == 1)
+        let is = |what: &str| count(told, "audit", what);
+        Ok(is("flows")? == 2 && is("unreadable")? == 1 && is("waiting")? == 1)
     })?;
-    assert_eq!(count(&told, "audit", "waiting")?, 1);
     assert_eq!(field(&told, "last_error"), Term::Nil);
     assert_eq!(ids(&packed(&store, "audit")?), ["a", "z"]);
     // It costs no pack to look at it again.

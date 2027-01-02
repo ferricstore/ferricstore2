@@ -110,17 +110,32 @@ mod suite {
         Ok(())
     }
 
+    /// The leases to try: on a slow machine one may end before it is extended,
+    /// and the next one is longer.
+    const LEASES: [u64; 3] = [200, 1_000, 5_000];
+
     #[test]
     fn credits_kept_ahead_come_back_though_a_long_flow_runs_on() -> TestResult {
-        // An approximate limit's first claim spends the whole limit ahead for a
-        // 200 ms lease. The Flow it took then runs on for long, so the limit's
-        // lease lasts, and the credits kept ahead must not be lost with it.
+        for lease_ms in LEASES {
+            if credits_come_back(lease_ms)? {
+                return Ok(());
+            }
+        }
+        Err("every lease ended before it was extended".into())
+    }
+
+    /// An approximate limit's first claim spends the whole limit ahead for a
+    /// lease of `lease_ms`. The Flow it took then runs on for long, so the
+    /// limit's lease lasts, and the credits kept ahead must not be lost with
+    /// it. Whether the Flow's lease was extended before it ended.
+    fn credits_come_back(lease_ms: u64) -> TestResult<bool> {
         let dir = TempDir::new("kept-ahead")?;
         let node = open_node(&dir, 4)?;
         set_running_policy(&node, "long-q", 4, false)?;
         create_flows(&node, "long-q", &["long", "short-1", "short-2", "short-3"])?;
         let mut claim = blocking_claim("long-q", "w-long", 1, None, None);
-        claim.lease_ms = 200;
+        claim.lease_ms = lease_ms;
+        let taken = Instant::now();
         let flows = call_sync(|reply| QueueService::claim(&node, claim, reply))??;
         let long = flows.first().ok_or("the first claim took nothing")?;
         let extend = vec![
@@ -130,13 +145,18 @@ mod suite {
             ("fencing_token", Term::Int(i64::try_from(long.fence)?)),
             ("lease_ms", Term::Int(60_000)),
         ];
-        let _reply = run_flow(&node, "FLOW.EXTEND_LEASE", extend)?;
-        std::thread::sleep(Duration::from_millis(250));
+        let extended = run_flow(&node, "FLOW.EXTEND_LEASE", extend);
+        // A lease is counted in whole milliseconds, the first one begun.
+        if extended.is_err() && taken.elapsed() >= Duration::from_millis(lease_ms - 1) {
+            return Ok(false);
+        }
+        extended?;
+        std::thread::sleep(Duration::from_millis(lease_ms + 50));
         for turn in 0..3 {
             let flow = claim_soon(&node, "long-q", &format!("w-short-{turn}"))?;
             assert_ne!(flow.id, long.id);
         }
-        Ok(())
+        Ok(true)
     }
 
     #[test]
